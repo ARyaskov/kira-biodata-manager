@@ -7,6 +7,7 @@ use serde_json::Value;
 
 use crate::domain::UniprotId;
 use crate::error::KiraError;
+use crate::utils::send_with_retries;
 
 #[derive(Debug, Clone)]
 pub struct UniprotRecord {
@@ -106,42 +107,6 @@ impl UniprotHttpClient {
         Ok(Self { client })
     }
 
-    fn send_with_retries<F>(
-        &self,
-        mut make_req: F,
-    ) -> Result<reqwest::blocking::Response, KiraError>
-    where
-        F: FnMut() -> reqwest::blocking::RequestBuilder,
-    {
-        const MAX_RETRIES: usize = 3;
-        const BASE_DELAY_MS: u64 = 200;
-        let mut attempt = 0usize;
-        loop {
-            let response = make_req().send();
-            match response {
-                Ok(resp) => {
-                    let status = resp.status().as_u16();
-                    if attempt < MAX_RETRIES && is_retryable_status(status) {
-                        let delay = BASE_DELAY_MS * (attempt as u64 + 1);
-                        std::thread::sleep(Duration::from_millis(delay));
-                        attempt += 1;
-                        continue;
-                    }
-                    return Ok(resp);
-                }
-                Err(err) => {
-                    if attempt < MAX_RETRIES && is_retryable_error(&err) {
-                        let delay = BASE_DELAY_MS * (attempt as u64 + 1);
-                        std::thread::sleep(Duration::from_millis(delay));
-                        attempt += 1;
-                        continue;
-                    }
-                    return Err(KiraError::UniprotHttp(err.to_string()));
-                }
-            }
-        }
-    }
-
     fn handle_status(
         response: reqwest::blocking::Response,
     ) -> Result<reqwest::blocking::Response, KiraError> {
@@ -169,13 +134,14 @@ impl UniprotClient for UniprotHttpClient {
         let metadata_url = Self::metadata_url(id);
         let fasta_url = Self::fasta_url(id);
 
-        let response = self.send_with_retries(|| self.client.get(&metadata_url))?;
+        let response =
+            send_with_retries(|| self.client.get(&metadata_url), KiraError::UniprotHttp)?;
         let response = Self::handle_status(response)?;
         let raw_json: Value = response
             .json()
             .map_err(|err| KiraError::UniprotHttp(err.to_string()))?;
 
-        let response = self.send_with_retries(|| self.client.get(&fasta_url))?;
+        let response = send_with_retries(|| self.client.get(&fasta_url), KiraError::UniprotHttp)?;
         let response = Self::handle_status(response)?;
         let fasta = response
             .text()
@@ -198,30 +164,18 @@ pub fn extract_metadata(raw: &Value) -> Result<UniprotMetadata, KiraError> {
         .unwrap_or("unknown")
         .to_string();
     let protein_name = raw
-        .get("proteinDescription")
-        .and_then(|v| v.get("recommendedName"))
-        .and_then(|v| v.get("fullName"))
-        .and_then(|v| v.get("value"))
+        .pointer("/proteinDescription/recommendedName/fullName/value")
         .and_then(|v| v.as_str())
         .map(|v| v.to_string())
         .or_else(|| {
-            raw.get("proteinDescription")
-                .and_then(|v| v.get("submissionNames"))
-                .and_then(|v| v.as_array())
-                .and_then(|arr| arr.first())
-                .and_then(|v| v.get("fullName"))
-                .and_then(|v| v.get("value"))
+            raw.pointer("/proteinDescription/submissionNames/0/fullName/value")
                 .and_then(|v| v.as_str())
                 .map(|v| v.to_string())
         });
     let mut gene_names = Vec::new();
     if let Some(genes) = raw.get("genes").and_then(|v| v.as_array()) {
         for gene in genes {
-            if let Some(name) = gene
-                .get("geneName")
-                .and_then(|v| v.get("value"))
-                .and_then(|v| v.as_str())
-            {
+            if let Some(name) = gene.pointer("/geneName/value").and_then(|v| v.as_str()) {
                 gene_names.push(name.to_string());
             }
             if let Some(syns) = gene.get("synonyms").and_then(|v| v.as_array()) {
@@ -237,28 +191,26 @@ pub fn extract_metadata(raw: &Value) -> Result<UniprotMetadata, KiraError> {
     gene_names.dedup();
 
     let organism = raw
-        .get("organism")
-        .and_then(|v| v.get("scientificName"))
+        .pointer("/organism/scientificName")
         .and_then(|v| v.as_str())
         .map(|v| v.to_string());
-    let sequence_length = raw
-        .get("sequence")
-        .and_then(|v| v.get("length"))
-        .and_then(|v| v.as_u64());
+    let sequence_length = raw.pointer("/sequence/length").and_then(|v| v.as_u64());
 
     let mut isoforms = Vec::new();
     let mut canonical = true;
     if let Some(comments) = raw.get("comments").and_then(|v| v.as_array()) {
         for comment in comments {
-            if comment.get("commentType").and_then(|v| v.as_str()) == Some("ALTERNATIVE_PRODUCTS") {
-                if let Some(iso) = comment.get("isoforms").and_then(|v| v.as_array()) {
-                    for item in iso {
-                        if let Some(iso_ids) = item.get("isoformIds").and_then(|v| v.as_array()) {
-                            for iso_id in iso_ids {
-                                if let Some(id) = iso_id.as_str() {
-                                    isoforms.push(id.to_string());
-                                }
-                            }
+            if comment.get("commentType").and_then(|v| v.as_str()) != Some("ALTERNATIVE_PRODUCTS") {
+                continue;
+            }
+            let Some(iso) = comment.get("isoforms").and_then(|v| v.as_array()) else {
+                continue;
+            };
+            for item in iso {
+                if let Some(iso_ids) = item.get("isoformIds").and_then(|v| v.as_array()) {
+                    for iso_id in iso_ids {
+                        if let Some(id) = iso_id.as_str() {
+                            isoforms.push(id.to_string());
                         }
                     }
                 }
@@ -278,25 +230,16 @@ pub fn extract_metadata(raw: &Value) -> Result<UniprotMetadata, KiraError> {
                 .and_then(|v| v.as_str())
                 .map(|v| v.to_string());
             let start = item
-                .get("location")
-                .and_then(|v| v.get("start"))
-                .and_then(|v| v.get("value"))
+                .pointer("/location/start/value")
                 .and_then(|v| v.as_u64());
-            let end = item
-                .get("location")
-                .and_then(|v| v.get("end"))
-                .and_then(|v| v.get("value"))
-                .and_then(|v| v.as_u64());
+            let end = item.pointer("/location/end/value").and_then(|v| v.as_u64());
             let entry = FeatureItem {
                 name: ftype.to_string(),
                 start,
                 end,
                 description,
                 qualifier: item
-                    .get("featureCrossReferences")
-                    .and_then(|v| v.as_array())
-                    .and_then(|arr| arr.first())
-                    .and_then(|v| v.get("id"))
+                    .pointer("/featureCrossReferences/0/id")
                     .and_then(|v| v.as_str())
                     .map(|v| v.to_string()),
             };
@@ -370,10 +313,8 @@ pub fn extract_metadata(raw: &Value) -> Result<UniprotMetadata, KiraError> {
                     }
                 }
                 Some("CATALYTIC_ACTIVITY") => {
-                    if let Some(reaction) = comment
-                        .get("reaction")
-                        .and_then(|v| v.get("name"))
-                        .and_then(|v| v.as_str())
+                    if let Some(reaction) =
+                        comment.pointer("/reaction/name").and_then(|v| v.as_str())
                     {
                         functions.push(reaction.to_string());
                     }
@@ -406,8 +347,7 @@ pub fn extract_metadata(raw: &Value) -> Result<UniprotMetadata, KiraError> {
             let id = xref.get("id").and_then(|v| v.as_str());
             match (db, id) {
                 ("PDB", Some(value)) => cross_refs.pdb.push(value.to_string()),
-                ("RefSeq", Some(value)) => cross_refs.ncbi.push(value.to_string()),
-                ("GeneID", Some(value)) => cross_refs.ncbi.push(value.to_string()),
+                ("RefSeq" | "GeneID", Some(value)) => cross_refs.ncbi.push(value.to_string()),
                 _ => {}
             }
         }
@@ -430,79 +370,66 @@ pub fn extract_metadata(raw: &Value) -> Result<UniprotMetadata, KiraError> {
     })
 }
 
-fn is_retryable_status(status: u16) -> bool {
-    matches!(status, 429 | 500 | 502 | 503 | 504)
-}
-
-fn is_retryable_error(err: &reqwest::Error) -> bool {
-    err.is_timeout() || err.is_connect() || err.is_request()
-}
-
 fn is_mature_feature(item: &Value, entry: &FeatureItem) -> bool {
-    if has_note_keyword(item, "mature") {
+    if has_note_keyword(item, "mature") || has_feature_ref_keyword(item, "mature") {
         return true;
     }
-    if has_feature_ref_keyword(item, "mature") {
-        return true;
-    }
-    if let Some(desc) = entry.description.as_ref() {
-        return desc.to_lowercase().contains("mature");
-    }
-    false
+    entry
+        .description
+        .as_ref()
+        .is_some_and(|desc| desc.to_lowercase().contains("mature"))
 }
 
 fn is_propeptide_feature(item: &Value, entry: &FeatureItem) -> bool {
-    if has_note_keyword(item, "propeptide") {
+    if has_note_keyword(item, "propeptide") || has_feature_ref_keyword(item, "propeptide") {
         return true;
     }
-    if has_feature_ref_keyword(item, "propeptide") {
-        return true;
-    }
-    if let Some(desc) = entry.description.as_ref() {
-        return desc.to_lowercase().contains("propeptide");
-    }
-    false
+    entry
+        .description
+        .as_ref()
+        .is_some_and(|desc| desc.to_lowercase().contains("propeptide"))
 }
 
 fn has_note_keyword(item: &Value, keyword: &str) -> bool {
-    if let Some(note) = item.get("note") {
-        if let Some(texts) = note.get("texts").and_then(|v| v.as_array()) {
-            for text in texts {
-                if let Some(value) = text.get("value").and_then(|v| v.as_str()) {
-                    if value.to_lowercase().contains(keyword) {
-                        return true;
-                    }
-                }
-            }
-        }
-        if let Some(value) = note.get("value").and_then(|v| v.as_str()) {
-            if value.to_lowercase().contains(keyword) {
+    let Some(note) = item.get("note") else {
+        return false;
+    };
+    if let Some(texts) = note.get("texts").and_then(|v| v.as_array()) {
+        for text in texts {
+            if let Some(value) = text.get("value").and_then(|v| v.as_str())
+                && value.to_lowercase().contains(keyword)
+            {
                 return true;
             }
         }
+    }
+    if let Some(value) = note.get("value").and_then(|v| v.as_str())
+        && value.to_lowercase().contains(keyword)
+    {
+        return true;
     }
     false
 }
 
 fn has_feature_ref_keyword(item: &Value, keyword: &str) -> bool {
-    if let Some(refs) = item
+    let Some(refs) = item
         .get("featureCrossReferences")
         .and_then(|v| v.as_array())
-    {
-        for entry in refs {
-            if let Some(id) = entry.get("id").and_then(|v| v.as_str()) {
-                if id.to_lowercase().contains(keyword) {
+    else {
+        return false;
+    };
+    for entry in refs {
+        if let Some(id) = entry.get("id").and_then(|v| v.as_str())
+            && id.to_lowercase().contains(keyword)
+        {
+            return true;
+        }
+        if let Some(props) = entry.get("properties").and_then(|v| v.as_array()) {
+            for prop in props {
+                if let Some(value) = prop.get("value").and_then(|v| v.as_str())
+                    && value.to_lowercase().contains(keyword)
+                {
                     return true;
-                }
-            }
-            if let Some(props) = entry.get("properties").and_then(|v| v.as_array()) {
-                for prop in props {
-                    let value = prop.get("value").and_then(|v| v.as_str());
-                    if let Some(value) = value {
-                        if value.to_lowercase().contains(keyword) {
-                            return true;
-                        }
-                    }
                 }
             }
         }

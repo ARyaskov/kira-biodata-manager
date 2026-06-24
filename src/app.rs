@@ -1,7 +1,9 @@
 use std::fs;
+use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::time::Duration;
 
-use camino::Utf8PathBuf;
+use camino::{Utf8Path, Utf8PathBuf};
+use rayon::prelude::*;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -15,7 +17,11 @@ use crate::error::KiraError;
 use crate::geo::{GeoClient, extract_organism, extract_supplementary_urls};
 use crate::knowledge::{KnowledgeClient, parse_go_header};
 use crate::ncbi::NcbiClient;
+use crate::providers::alphafold::AlphafoldClient;
 use crate::providers::doi::{DoiResolution, DoiResolver};
+use crate::providers::ena::EnaClient;
+use crate::providers::ensembl::EnsemblClient;
+use crate::providers::pfam::PfamClient;
 use crate::rcsb::{RcsbClient, RcsbMetadata};
 use crate::srr::{SrrClient, ToolInfo};
 use crate::store::{Metadata, Store, atomic_rename_dir};
@@ -141,6 +147,10 @@ pub struct App<
     U: UniprotClient,
     G: GeoClient,
     K: KnowledgeClient,
+    A: AlphafoldClient = crate::providers::alphafold::AlphafoldHttpClient,
+    E: EnsemblClient = crate::providers::ensembl::EnsemblHttpClient,
+    P: PfamClient = crate::providers::pfam::PfamHttpClient,
+    EN: EnaClient = crate::providers::ena::EnaHttpClient,
 > {
     store: Store,
     ncbi: N,
@@ -149,10 +159,24 @@ pub struct App<
     uniprot: U,
     geo: G,
     knowledge: K,
+    alphafold: Option<A>,
+    ensembl: Option<E>,
+    pfam: Option<P>,
+    ena: Option<EN>,
 }
 
-impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient, K: KnowledgeClient>
-    App<N, R, S, U, G, K>
+impl<
+    N: NcbiClient,
+    R: RcsbClient,
+    S: SrrClient,
+    U: UniprotClient,
+    G: GeoClient,
+    K: KnowledgeClient,
+    A: AlphafoldClient,
+    E: EnsemblClient,
+    P: PfamClient,
+    EN: EnaClient,
+> App<N, R, S, U, G, K, A, E, P, EN>
 {
     pub fn new(store: Store, ncbi: N, rcsb: R, srr: S, uniprot: U, geo: G, knowledge: K) -> Self {
         Self {
@@ -163,7 +187,31 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
             uniprot,
             geo,
             knowledge,
+            alphafold: None,
+            ensembl: None,
+            pfam: None,
+            ena: None,
         }
+    }
+
+    pub fn with_alphafold(mut self, client: A) -> Self {
+        self.alphafold = Some(client);
+        self
+    }
+
+    pub fn with_ensembl(mut self, client: E) -> Self {
+        self.ensembl = Some(client);
+        self
+    }
+
+    pub fn with_pfam(mut self, client: P) -> Self {
+        self.pfam = Some(client);
+        self
+    }
+
+    pub fn with_ena(mut self, client: EN) -> Self {
+        self.ena = Some(client);
+        self
     }
 
     pub fn fetch(
@@ -174,10 +222,25 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
         options: FetchOptions,
         sink: &dyn ProgressSink,
     ) -> Result<FetchResult, KiraError> {
+        let result = self.fetch_inner(specifier, config, overrides, options.clone(), sink)?;
+        if !options.dry_run {
+            self.update_lockfile(&result.items, sink)?;
+        }
+        Ok(result)
+    }
+
+    fn fetch_inner(
+        &self,
+        specifier: Option<DatasetSpecifier>,
+        config: Option<&ResolvedConfig>,
+        overrides: FetchOverrides,
+        options: FetchOptions,
+        sink: &dyn ProgressSink,
+    ) -> Result<FetchResult, KiraError> {
         let mut items = Vec::new();
 
-        if let Some(DatasetSpecifier::Doi(doi)) = specifier.clone() {
-            return self.fetch_doi(doi, overrides, options, sink);
+        if let Some(DatasetSpecifier::Doi(doi)) = &specifier {
+            return self.fetch_doi(doi.clone(), overrides, options, sink);
         }
 
         if let Some(spec) = specifier {
@@ -233,6 +296,68 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
         })
     }
 
+    fn update_lockfile(
+        &self,
+        items: &[FetchItemResult],
+        sink: &dyn ProgressSink,
+    ) -> Result<(), KiraError> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let lock_path = crate::lock::Lockfile::project_path(self.store.project_root());
+        let mut lock = crate::lock::Lockfile::load(&lock_path)?;
+        let mut changed = false;
+        for item in items {
+            let Some(path) = item.project_path.as_deref() else {
+                continue;
+            };
+            let std_path = std::path::Path::new(path);
+            if !std_path.exists() {
+                continue;
+            }
+            let (kind, digest, size) = if std_path.is_dir() {
+                let digest = crate::hashing::sha256_dir(std_path)?;
+                (crate::lock::LockKind::Directory, digest, None)
+            } else {
+                let digest = crate::hashing::sha256_file(std_path)?;
+                let size = std::fs::metadata(std_path).ok().map(|m| m.len());
+                (crate::lock::LockKind::File, digest, size)
+            };
+            let entry = crate::lock::LockEntry {
+                dataset_type: item.dataset_type.clone(),
+                id: item.id.clone(),
+                source: item.source.clone(),
+                format: item.format.clone(),
+                release: None,
+                kind,
+                algorithm: "sha256".to_string(),
+                digest,
+                resolved_path: path.to_string(),
+                size_bytes: size,
+                recorded_at: crate::lock::now_iso(),
+                source_urls: Vec::new(),
+            };
+            lock.upsert(entry);
+            changed = true;
+        }
+        if changed {
+            lock.save(&lock_path)?;
+            sink.event(ProgressEvent {
+                message: format!("lockfile updated: {}", lock_path.display()),
+                elapsed: None,
+            });
+        }
+        Ok(())
+    }
+
+    pub fn verify(&self) -> Result<crate::verify::VerifyReport, KiraError> {
+        crate::verify::verify_project(&self.store)
+    }
+
+    pub fn doctor(&self) -> Result<crate::doctor::DoctorReport, KiraError> {
+        crate::doctor::run_doctor(&self.store)
+    }
+
     pub fn list(&self, sink: &dyn ProgressSink) -> Result<ListResult, KiraError> {
         sink.event(ProgressEvent {
             message: "phase=Resolve; scanning stores".to_string(),
@@ -253,7 +378,7 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
                 project_path: None,
                 cache_path: None,
             });
-            value.project_path = Some(entry.resolved_path.clone());
+            value.project_path = Some(entry.resolved_path);
         }
 
         for entry in cache_metadata {
@@ -266,7 +391,7 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
                 project_path: None,
                 cache_path: None,
             });
-            value.cache_path = Some(entry.resolved_path.clone());
+            value.cache_path = Some(entry.resolved_path);
         }
 
         Ok(ListResult {
@@ -279,40 +404,22 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
         specifier: DatasetSpecifier,
         sink: &dyn ProgressSink,
     ) -> Result<InfoResult, KiraError> {
-        let key = match &specifier {
-            DatasetSpecifier::Protein(id) => ("protein".to_string(), id.as_str().to_string()),
-            DatasetSpecifier::Genome(acc) => ("genome".to_string(), acc.as_str().to_string()),
-            DatasetSpecifier::Srr(id) => ("srr".to_string(), id.as_str().to_string()),
-            DatasetSpecifier::Uniprot(id) => ("uniprot".to_string(), id.as_str().to_string()),
-            DatasetSpecifier::Doi(id) => ("doi".to_string(), id.as_str().to_string()),
-            DatasetSpecifier::Expression(id) => ("expression".to_string(), id.as_str().to_string()),
-            DatasetSpecifier::Expression10x(id) => {
-                ("expression10x".to_string(), id.as_str().to_string())
-            }
-            DatasetSpecifier::Go => ("go".to_string(), "go".to_string()),
-            DatasetSpecifier::Kegg => ("kegg".to_string(), "kegg".to_string()),
-            DatasetSpecifier::Reactome => ("reactome".to_string(), "reactome".to_string()),
-        };
-
+        let (dataset_type, id) = info_key(&specifier);
         sink.event(ProgressEvent {
-            message: format!("phase=Resolve; looking up {}", key.1),
+            message: format!("phase=Resolve; looking up {}", id),
             elapsed: None,
         });
 
-        let project = Store::list_metadata(self.store.project_root())?;
-        let cache = Store::list_metadata(self.store.cache_root())?;
-        let project_meta = project
-            .into_iter()
-            .find(|meta| meta.dataset_type == key.0 && meta.id == key.1);
-        let cache_meta = cache
-            .into_iter()
-            .find(|meta| meta.dataset_type == key.0 && meta.id == key.1);
+        let project_path = self.store.project_metadata_path(&dataset_type, &id);
+        let cache_path = self.store.cache_metadata_path(&dataset_type, &id);
+        let project_meta = read_metadata_file(project_path.as_std_path());
+        let cache_meta = read_metadata_file(cache_path.as_std_path());
 
         if project_meta.is_none() && cache_meta.is_none() {
-            return Err(KiraError::DatasetNotFound(format!("{}:{}", key.0, key.1)));
+            return Err(KiraError::DatasetNotFound(format!("{dataset_type}:{id}")));
         }
 
-        let details = match key.0.as_str() {
+        let details = match dataset_type.as_str() {
             "uniprot" => load_uniprot_details(project_meta.as_ref(), cache_meta.as_ref()),
             "doi" => load_doi_details(project_meta.as_ref(), cache_meta.as_ref()),
             "expression" | "expression10x" => {
@@ -325,8 +432,6 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
         };
 
         Ok(InfoResult {
-            dataset_type: key.0,
-            id: key.1,
             format: project_meta
                 .as_ref()
                 .and_then(|meta| meta.format.clone())
@@ -337,6 +442,8 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
                 .or_else(|| cache_meta.as_ref().map(|meta| meta.source.clone())),
             project_path: project_meta.map(|meta| meta.resolved_path),
             cache_path: cache_meta.map(|meta| meta.resolved_path),
+            dataset_type,
+            id,
             details,
         })
     }
@@ -452,16 +559,7 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
             (DatasetSpecifier::Protein(id), Registry::Rcsb) => {
                 self.fetch_protein(id, overrides.protein_format, options, sink)
             }
-            (DatasetSpecifier::Protein(id), Registry::Ncbi) => {
-                self.fetch_protein(id, overrides.protein_format, options, sink)
-            }
             (DatasetSpecifier::Genome(acc), Registry::Ncbi) => self.fetch_genome_with_include(
-                acc,
-                crate::config::default_genome_include(),
-                options,
-                sink,
-            ),
-            (DatasetSpecifier::Genome(acc), Registry::Rcsb) => self.fetch_genome_with_include(
                 acc,
                 crate::config::default_genome_include(),
                 options,
@@ -489,10 +587,321 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
             (DatasetSpecifier::Go, Registry::Go) => self.fetch_go(options, sink),
             (DatasetSpecifier::Kegg, Registry::Kegg) => self.fetch_kegg(options, sink),
             (DatasetSpecifier::Reactome, Registry::Reactome) => self.fetch_reactome(options, sink),
+            (DatasetSpecifier::Alphafold(id), Registry::Alphafold) => {
+                self.fetch_alphafold(id, options, sink)
+            }
+            (DatasetSpecifier::Ensembl(spec), Registry::Ensembl) => {
+                self.fetch_ensembl(spec, options, sink)
+            }
+            (DatasetSpecifier::Pfam(id), Registry::Pfam) => self.fetch_pfam(id, options, sink),
             _ => Err(KiraError::InvalidFormat(
                 "unsupported registry for dataset type".to_string(),
             )),
         }
+    }
+
+    fn fetch_alphafold(
+        &self,
+        id: UniprotId,
+        options: FetchOptions,
+        sink: &dyn ProgressSink,
+    ) -> Result<FetchItemResult, KiraError> {
+        sink.event(ProgressEvent {
+            message: format!("phase=Resolve; alphafold {}", id.as_str()),
+            elapsed: None,
+        });
+        let client = self
+            .alphafold
+            .as_ref()
+            .ok_or_else(|| KiraError::Filesystem("AlphaFold client not configured".to_string()))?;
+        if !options.dry_run {
+            self.store.ensure_project_root()?;
+            self.store.ensure_cache_root()?;
+        }
+        let project_dir = self.store.project_alphafold_dir(&id);
+        let cache_dir = self.store.cache_alphafold_dir(&id);
+        let project_file = project_dir.join(format!("AF-{}.pdb", id.as_str()));
+        let cache_file = cache_dir.join(format!("AF-{}.pdb", id.as_str()));
+
+        if !options.force && project_file.as_std_path().exists() {
+            return Ok(item_result(
+                "alphafold",
+                id.as_str(),
+                Some("pdb".to_string()),
+                "alphafold",
+                "project",
+                Some(project_file.to_string()),
+                cache_file
+                    .as_std_path()
+                    .exists()
+                    .then(|| cache_file.to_string()),
+            ));
+        }
+        if !options.force && cache_file.as_std_path().exists() {
+            if !options.dry_run {
+                Store::copy_file_atomic(&cache_file, &project_file)?;
+                let meta = self.build_metadata(
+                    "alphafold",
+                    "alphafold",
+                    id.as_str(),
+                    Some("pdb".to_string()),
+                    project_file.as_str(),
+                );
+                Store::write_metadata(
+                    &self.store.project_metadata_path("alphafold", id.as_str()),
+                    &meta,
+                )?;
+            }
+            return Ok(item_result(
+                "alphafold",
+                id.as_str(),
+                Some("pdb".to_string()),
+                "alphafold",
+                "cache",
+                Some(project_file.to_string()),
+                Some(cache_file.to_string()),
+            ));
+        }
+        if options.dry_run {
+            return Ok(item_result(
+                "alphafold",
+                id.as_str(),
+                Some("pdb".to_string()),
+                "alphafold",
+                "dry-run",
+                Some(project_file.to_string()),
+                (!options.no_cache).then(|| cache_file.to_string()),
+            ));
+        }
+        let version = crate::providers::alphafold::AlphafoldHttpClient::default_version();
+        client.download_model(&id, version, project_file.as_std_path())?;
+        let meta = self.build_metadata(
+            "alphafold",
+            "alphafold",
+            id.as_str(),
+            Some("pdb".to_string()),
+            project_file.as_str(),
+        );
+        Store::write_metadata(
+            &self.store.project_metadata_path("alphafold", id.as_str()),
+            &meta,
+        )?;
+        if !options.no_cache {
+            Store::copy_file_atomic(&project_file, &cache_file)?;
+            let meta = self.build_metadata(
+                "alphafold",
+                "alphafold",
+                id.as_str(),
+                Some("pdb".to_string()),
+                cache_file.as_str(),
+            );
+            Store::write_metadata(
+                &self.store.cache_metadata_path("alphafold", id.as_str()),
+                &meta,
+            )?;
+        }
+        Ok(item_result(
+            "alphafold",
+            id.as_str(),
+            Some("pdb".to_string()),
+            "alphafold",
+            "download",
+            Some(project_file.to_string()),
+            (!options.no_cache).then(|| cache_file.to_string()),
+        ))
+    }
+
+    fn fetch_ensembl(
+        &self,
+        spec: crate::domain::EnsemblSpecies,
+        options: FetchOptions,
+        sink: &dyn ProgressSink,
+    ) -> Result<FetchItemResult, KiraError> {
+        sink.event(ProgressEvent {
+            message: format!("phase=Resolve; ensembl {}", spec),
+            elapsed: None,
+        });
+        let client = self
+            .ensembl
+            .as_ref()
+            .ok_or_else(|| KiraError::Filesystem("Ensembl client not configured".to_string()))?;
+        if spec.release() == 0 {
+            return Err(KiraError::InvalidEnsemblSpecies(
+                "Ensembl species must include release: e.g. ensembl:homo_sapiens@111".to_string(),
+            ));
+        }
+        if !options.dry_run {
+            self.store.ensure_project_root()?;
+            self.store.ensure_cache_root()?;
+        }
+        let project_dir = self
+            .store
+            .project_ensembl_dir(spec.species(), spec.release());
+        let cache_dir = self.store.cache_ensembl_dir(spec.species(), spec.release());
+        let canonical = spec.as_canonical();
+
+        if !options.force && project_dir.as_std_path().exists() {
+            return Ok(item_result(
+                "ensembl",
+                &canonical,
+                None,
+                "ensembl",
+                "project",
+                Some(project_dir.to_string()),
+                cache_dir
+                    .as_std_path()
+                    .exists()
+                    .then(|| cache_dir.to_string()),
+            ));
+        }
+        if !options.force && cache_dir.as_std_path().exists() {
+            if !options.dry_run {
+                Store::copy_dir_atomic(&cache_dir, &project_dir)?;
+                let meta = self.build_metadata(
+                    "ensembl",
+                    "ensembl",
+                    &canonical,
+                    None,
+                    project_dir.as_str(),
+                );
+                Store::write_metadata(
+                    &self.store.project_metadata_path("ensembl", &canonical),
+                    &meta,
+                )?;
+            }
+            return Ok(item_result(
+                "ensembl",
+                &canonical,
+                None,
+                "ensembl",
+                "cache",
+                Some(project_dir.to_string()),
+                Some(cache_dir.to_string()),
+            ));
+        }
+        if options.dry_run {
+            return Ok(item_result(
+                "ensembl",
+                &canonical,
+                None,
+                "ensembl",
+                "dry-run",
+                Some(project_dir.to_string()),
+                (!options.no_cache).then(|| cache_dir.to_string()),
+            ));
+        }
+        std::fs::create_dir_all(project_dir.as_std_path())
+            .map_err(|err| KiraError::Filesystem(err.to_string()))?;
+        let fasta_path = project_dir.join("genome.fa.gz");
+        let gtf_path = project_dir.join("annotation.gtf.gz");
+        client.download_genome_fasta(spec.species(), spec.release(), fasta_path.as_std_path())?;
+        client.download_gtf(spec.species(), spec.release(), gtf_path.as_std_path())?;
+        let meta =
+            self.build_metadata("ensembl", "ensembl", &canonical, None, project_dir.as_str());
+        Store::write_metadata(
+            &self.store.project_metadata_path("ensembl", &canonical),
+            &meta,
+        )?;
+        if !options.no_cache {
+            Store::copy_dir_atomic(&project_dir, &cache_dir)?;
+            let meta =
+                self.build_metadata("ensembl", "ensembl", &canonical, None, cache_dir.as_str());
+            Store::write_metadata(
+                &self.store.cache_metadata_path("ensembl", &canonical),
+                &meta,
+            )?;
+        }
+        Ok(item_result(
+            "ensembl",
+            &canonical,
+            None,
+            "ensembl",
+            "download",
+            Some(project_dir.to_string()),
+            (!options.no_cache).then(|| cache_dir.to_string()),
+        ))
+    }
+
+    fn fetch_pfam(
+        &self,
+        id: crate::domain::PfamId,
+        options: FetchOptions,
+        sink: &dyn ProgressSink,
+    ) -> Result<FetchItemResult, KiraError> {
+        sink.event(ProgressEvent {
+            message: format!("phase=Resolve; pfam {}", id.as_str()),
+            elapsed: None,
+        });
+        let client = self
+            .pfam
+            .as_ref()
+            .ok_or_else(|| KiraError::Filesystem("Pfam client not configured".to_string()))?;
+        if !options.dry_run {
+            self.store.ensure_project_root()?;
+            self.store.ensure_cache_root()?;
+        }
+        let project_dir = self.store.project_pfam_dir(id.as_str());
+        let cache_dir = self.store.cache_pfam_dir(id.as_str());
+        let project_file = project_dir.join(format!("{}.json", id.as_str()));
+        let cache_file = cache_dir.join(format!("{}.json", id.as_str()));
+
+        if !options.force && project_file.as_std_path().exists() {
+            return Ok(item_result(
+                "pfam",
+                id.as_str(),
+                None,
+                "pfam",
+                "project",
+                Some(project_file.to_string()),
+                cache_file
+                    .as_std_path()
+                    .exists()
+                    .then(|| cache_file.to_string()),
+            ));
+        }
+        if !options.force && cache_file.as_std_path().exists() {
+            if !options.dry_run {
+                Store::copy_file_atomic(&cache_file, &project_file)?;
+            }
+            return Ok(item_result(
+                "pfam",
+                id.as_str(),
+                None,
+                "pfam",
+                "cache",
+                Some(project_file.to_string()),
+                Some(cache_file.to_string()),
+            ));
+        }
+        if options.dry_run {
+            return Ok(item_result(
+                "pfam",
+                id.as_str(),
+                None,
+                "pfam",
+                "dry-run",
+                Some(project_file.to_string()),
+                (!options.no_cache).then(|| cache_file.to_string()),
+            ));
+        }
+        client.download_entry(id.as_str(), project_file.as_std_path())?;
+        let meta = self.build_metadata("pfam", "pfam", id.as_str(), None, project_file.as_str());
+        Store::write_metadata(
+            &self.store.project_metadata_path("pfam", id.as_str()),
+            &meta,
+        )?;
+        if !options.no_cache {
+            Store::copy_file_atomic(&project_file, &cache_file)?;
+        }
+        Ok(item_result(
+            "pfam",
+            id.as_str(),
+            None,
+            "pfam",
+            "download",
+            Some(project_file.to_string()),
+            (!options.no_cache).then(|| cache_file.to_string()),
+        ))
     }
 
     fn fetch_doi(
@@ -511,7 +920,6 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
             self.store.ensure_project_root()?;
         }
 
-        let resolver = DoiResolver::new()?;
         let resolution_path = self.store.project_doi_resolution_path(&doi);
         let resolution = if !options.force && resolution_path.as_std_path().exists() {
             read_doi_resolution(&resolution_path)?
@@ -528,6 +936,7 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
                 message: "crossref.request".to_string(),
                 elapsed: None,
             });
+            let resolver = DoiResolver::new()?;
             let result = resolver.resolve_with_progress(&doi, |msg| {
                 sink.event(ProgressEvent {
                     message: msg.to_string(),
@@ -573,6 +982,9 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
         });
 
         for spec in resolved_specifiers {
+            if matches!(spec, DatasetSpecifier::Doi(_)) {
+                continue;
+            }
             items.push(self.fetch_single(spec, overrides.clone(), options.clone(), sink)?);
         }
 
@@ -607,18 +1019,18 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
         let cache_dir = self.store.cache_expression_dir(&accession);
 
         if !options.force && self.store.project_exists(&project_dir) {
-            return Ok(FetchItemResult {
-                dataset_type: "expression".to_string(),
-                id: accession.as_str().to_string(),
-                format: None,
-                source: "geo".to_string(),
-                action: "project".to_string(),
-                project_path: Some(project_dir.to_string()),
-                cache_path: cache_dir
+            return Ok(item_result(
+                "expression",
+                accession.as_str(),
+                None,
+                "geo",
+                "project",
+                Some(project_dir.to_string()),
+                cache_dir
                     .as_std_path()
                     .exists()
                     .then(|| cache_dir.to_string()),
-            });
+            ));
         }
 
         if !options.force && self.store.cache_exists(&cache_dir) {
@@ -638,15 +1050,15 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
                     &meta,
                 )?;
             }
-            return Ok(FetchItemResult {
-                dataset_type: "expression".to_string(),
-                id: accession.as_str().to_string(),
-                format: None,
-                source: "geo".to_string(),
-                action: "cache".to_string(),
-                project_path: Some(project_dir.to_string()),
-                cache_path: Some(cache_dir.to_string()),
-            });
+            return Ok(item_result(
+                "expression",
+                accession.as_str(),
+                None,
+                "geo",
+                "cache",
+                Some(project_dir.to_string()),
+                Some(cache_dir.to_string()),
+            ));
         }
 
         let soft_text = self.geo.fetch_soft_text(&accession)?;
@@ -658,25 +1070,22 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
         }
 
         if options.dry_run {
-            return Ok(FetchItemResult {
-                dataset_type: "expression".to_string(),
-                id: accession.as_str().to_string(),
-                format: None,
-                source: "geo".to_string(),
-                action: "dry-run".to_string(),
-                project_path: Some(project_dir.to_string()),
-                cache_path: (!options.no_cache).then(|| cache_dir.to_string()),
-            });
+            return Ok(item_result(
+                "expression",
+                accession.as_str(),
+                None,
+                "geo",
+                "dry-run",
+                Some(project_dir.to_string()),
+                (!options.no_cache).then(|| cache_dir.to_string()),
+            ));
         }
 
-        let target_dir = if options.no_cache {
-            &project_dir
-        } else {
-            &cache_dir
-        };
-        let parent = target_dir
+        let parent = project_dir
             .parent()
             .ok_or_else(|| KiraError::Filesystem("invalid target dir".to_string()))?;
+        fs::create_dir_all(parent.as_std_path())
+            .map_err(|err| KiraError::Filesystem(err.to_string()))?;
         let temp_dir = tempfile::Builder::new()
             .prefix("kira-bm-geo")
             .tempdir_in(parent.as_std_path())
@@ -693,19 +1102,27 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
         )
         .map_err(|err| KiraError::Filesystem(err.to_string()))?;
 
-        let mut files = Vec::new();
-        for url in &urls {
-            let rel = geo_relative_path(url);
-            let dest = temp_path.join(&rel);
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent.as_std_path())
+        let download_plan: Vec<_> = urls
+            .iter()
+            .map(|url| (url.clone(), geo_relative_path(url)))
+            .collect();
+        for (_, rel) in &download_plan {
+            if let Some(parent) = std::path::Path::new(rel).parent()
+                && !parent.as_os_str().is_empty()
+            {
+                let target = temp_path.as_std_path().join(parent);
+                fs::create_dir_all(&target)
                     .map_err(|err| KiraError::Filesystem(err.to_string()))?;
             }
-            self.geo.download_url(url, dest.as_std_path())?;
-            if let Some(name) = dest.file_name() {
-                files.push(name.to_string());
-            }
         }
+        let files: Vec<String> = download_plan
+            .par_iter()
+            .map(|(url, rel)| -> Result<String, KiraError> {
+                let dest = temp_path.join(rel);
+                self.geo.download_url(url, dest.as_std_path())?;
+                Ok(dest.file_name().map(|n| n.to_string()).unwrap_or_default())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
         let meta = ExpressionMetadataFile {
             registry: "geo".to_string(),
@@ -714,21 +1131,18 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
             organism: extract_organism(&soft_text),
             bundle_format: None,
             n_bundles: None,
-            files: files.clone(),
+            files: files.into_iter().filter(|s| !s.is_empty()).collect(),
             downloaded_at: iso_timestamp(),
         };
         let meta_path = metadata_dir.join("metadata.json");
-        let meta_bytes = serde_json::to_vec_pretty(&meta)
-            .map_err(|err| KiraError::Filesystem(err.to_string()))?;
+        let meta_bytes =
+            serde_json::to_vec(&meta).map_err(|err| KiraError::Filesystem(err.to_string()))?;
         fs::write(meta_path.as_std_path(), meta_bytes)
             .map_err(|err| KiraError::Filesystem(err.to_string()))?;
 
-        atomic_rename_dir(temp_path.as_std_path(), target_dir.as_std_path())
+        let kept = temp_dir.keep();
+        atomic_rename_dir(kept.as_path(), project_dir.as_std_path())
             .map_err(|err| KiraError::Filesystem(err.to_string()))?;
-
-        if !options.no_cache {
-            Store::copy_dir_atomic(&cache_dir, &project_dir)?;
-        }
 
         let project_meta = self.build_metadata(
             "geo",
@@ -745,6 +1159,7 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
         )?;
 
         if !options.no_cache {
+            Store::copy_dir_atomic(&project_dir, &cache_dir)?;
             let cache_meta = self.build_metadata(
                 "geo",
                 "expression",
@@ -760,15 +1175,15 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
             )?;
         }
 
-        Ok(FetchItemResult {
-            dataset_type: "expression".to_string(),
-            id: accession.as_str().to_string(),
-            format: None,
-            source: "geo".to_string(),
-            action: "download".to_string(),
-            project_path: Some(project_dir.to_string()),
-            cache_path: (!options.no_cache).then(|| cache_dir.to_string()),
-        })
+        Ok(item_result(
+            "expression",
+            accession.as_str(),
+            None,
+            "geo",
+            "download",
+            Some(project_dir.to_string()),
+            (!options.no_cache).then(|| cache_dir.to_string()),
+        ))
     }
 
     fn fetch_expression10x(
@@ -790,18 +1205,18 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
         let cache_dir = self.store.cache_expression10x_dir(&accession);
 
         if !options.force && self.store.project_exists(&project_dir) {
-            return Ok(FetchItemResult {
-                dataset_type: "expression10x".to_string(),
-                id: accession.as_str().to_string(),
-                format: None,
-                source: "geo".to_string(),
-                action: "project".to_string(),
-                project_path: Some(project_dir.to_string()),
-                cache_path: cache_dir
+            return Ok(item_result(
+                "expression10x",
+                accession.as_str(),
+                None,
+                "geo",
+                "project",
+                Some(project_dir.to_string()),
+                cache_dir
                     .as_std_path()
                     .exists()
                     .then(|| cache_dir.to_string()),
-            });
+            ));
         }
 
         if !options.force && self.store.cache_exists(&cache_dir) {
@@ -821,15 +1236,15 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
                     &meta,
                 )?;
             }
-            return Ok(FetchItemResult {
-                dataset_type: "expression10x".to_string(),
-                id: accession.as_str().to_string(),
-                format: None,
-                source: "geo".to_string(),
-                action: "cache".to_string(),
-                project_path: Some(project_dir.to_string()),
-                cache_path: Some(cache_dir.to_string()),
-            });
+            return Ok(item_result(
+                "expression10x",
+                accession.as_str(),
+                None,
+                "geo",
+                "cache",
+                Some(project_dir.to_string()),
+                Some(cache_dir.to_string()),
+            ));
         }
 
         let soft_text = self.geo.fetch_soft_text(&accession)?;
@@ -842,25 +1257,22 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
         }
 
         if options.dry_run {
-            return Ok(FetchItemResult {
-                dataset_type: "expression10x".to_string(),
-                id: accession.as_str().to_string(),
-                format: None,
-                source: "geo".to_string(),
-                action: "dry-run".to_string(),
-                project_path: Some(project_dir.to_string()),
-                cache_path: (!options.no_cache).then(|| cache_dir.to_string()),
-            });
+            return Ok(item_result(
+                "expression10x",
+                accession.as_str(),
+                None,
+                "geo",
+                "dry-run",
+                Some(project_dir.to_string()),
+                (!options.no_cache).then(|| cache_dir.to_string()),
+            ));
         }
 
-        let target_dir = if options.no_cache {
-            &project_dir
-        } else {
-            &cache_dir
-        };
-        let parent = target_dir
+        let parent = project_dir
             .parent()
             .ok_or_else(|| KiraError::Filesystem("invalid target dir".to_string()))?;
+        fs::create_dir_all(parent.as_std_path())
+            .map_err(|err| KiraError::Filesystem(err.to_string()))?;
         let temp_dir = tempfile::Builder::new()
             .prefix("kira-bm-geo")
             .tempdir_in(parent.as_std_path())
@@ -877,21 +1289,27 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
         )
         .map_err(|err| KiraError::Filesystem(err.to_string()))?;
 
-        let mut file_names = Vec::new();
-        for bundle in &bundles {
-            for url in &bundle.urls {
-                let rel = geo_relative_path(url);
-                let dest = temp_path.join(&rel);
-                if let Some(parent) = dest.parent() {
-                    fs::create_dir_all(parent.as_std_path())
-                        .map_err(|err| KiraError::Filesystem(err.to_string()))?;
-                }
-                self.geo.download_url(url, dest.as_std_path())?;
-                if let Some(name) = dest.file_name() {
-                    file_names.push(name.to_string());
-                }
+        let download_plan: Vec<(String, String)> = bundles
+            .iter()
+            .flat_map(|b| b.urls.iter().map(|u| (u.clone(), geo_relative_path(u))))
+            .collect();
+        for (_, rel) in &download_plan {
+            if let Some(parent) = std::path::Path::new(rel).parent()
+                && !parent.as_os_str().is_empty()
+            {
+                let target = temp_path.as_std_path().join(parent);
+                fs::create_dir_all(&target)
+                    .map_err(|err| KiraError::Filesystem(err.to_string()))?;
             }
         }
+        let file_names: Vec<String> = download_plan
+            .par_iter()
+            .map(|(url, rel)| -> Result<String, KiraError> {
+                let dest = temp_path.join(rel);
+                self.geo.download_url(url, dest.as_std_path())?;
+                Ok(dest.file_name().map(|n| n.to_string()).unwrap_or_default())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
 
         let meta = ExpressionMetadataFile {
             registry: "geo".to_string(),
@@ -900,21 +1318,18 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
             organism: extract_organism(&soft_text),
             bundle_format: Some("10x".to_string()),
             n_bundles: Some(bundles.len()),
-            files: unique_sorted(file_names),
+            files: unique_sorted(file_names.into_iter().filter(|s| !s.is_empty()).collect()),
             downloaded_at: iso_timestamp(),
         };
         let meta_path = metadata_dir.join("metadata.json");
-        let meta_bytes = serde_json::to_vec_pretty(&meta)
-            .map_err(|err| KiraError::Filesystem(err.to_string()))?;
+        let meta_bytes =
+            serde_json::to_vec(&meta).map_err(|err| KiraError::Filesystem(err.to_string()))?;
         fs::write(meta_path.as_std_path(), meta_bytes)
             .map_err(|err| KiraError::Filesystem(err.to_string()))?;
 
-        atomic_rename_dir(temp_path.as_std_path(), target_dir.as_std_path())
+        let kept = temp_dir.keep();
+        atomic_rename_dir(kept.as_path(), project_dir.as_std_path())
             .map_err(|err| KiraError::Filesystem(err.to_string()))?;
-
-        if !options.no_cache {
-            Store::copy_dir_atomic(&cache_dir, &project_dir)?;
-        }
 
         let project_meta = self.build_metadata(
             "geo",
@@ -931,6 +1346,7 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
         )?;
 
         if !options.no_cache {
+            Store::copy_dir_atomic(&project_dir, &cache_dir)?;
             let cache_meta = self.build_metadata(
                 "geo",
                 "expression10x",
@@ -946,15 +1362,15 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
             )?;
         }
 
-        Ok(FetchItemResult {
-            dataset_type: "expression10x".to_string(),
-            id: accession.as_str().to_string(),
-            format: None,
-            source: "geo".to_string(),
-            action: "download".to_string(),
-            project_path: Some(project_dir.to_string()),
-            cache_path: (!options.no_cache).then(|| cache_dir.to_string()),
-        })
+        Ok(item_result(
+            "expression10x",
+            accession.as_str(),
+            None,
+            "geo",
+            "download",
+            Some(project_dir.to_string()),
+            (!options.no_cache).then(|| cache_dir.to_string()),
+        ))
     }
 
     fn fetch_go(
@@ -962,93 +1378,18 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
         options: FetchOptions,
         sink: &dyn ProgressSink,
     ) -> Result<FetchItemResult, KiraError> {
-        sink.event(ProgressEvent {
-            message: "phase=Resolve; go".to_string(),
-            elapsed: None,
-        });
-        if !options.dry_run {
-            if options.no_cache {
-                self.store.ensure_project_root()?;
-            } else {
-                self.store.ensure_cache_root()?;
-            }
-        }
-        let cache_dir = self.store.cache_kb_dir("go");
-        let project_dir = self.store.project_kb_dir("go");
-        if !options.force && self.store.cache_exists(&cache_dir) && !options.no_cache {
-            return Ok(FetchItemResult {
+        self.fetch_kb_simple(options, sink, "go", |client, dir| {
+            let obo_path = dir.join("go-basic.obo");
+            let obo_bytes = client.download_go(obo_path.as_std_path())?;
+            let (version, release_date) = parse_go_header(&obo_bytes);
+            Ok(KnowledgeMetadataFile {
+                registry: "go".to_string(),
                 dataset_type: "go".to_string(),
-                id: "go".to_string(),
-                format: None,
-                source: "go".to_string(),
-                action: "cache".to_string(),
-                project_path: None,
-                cache_path: Some(cache_dir.to_string()),
-            });
-        }
-        if options.dry_run {
-            return Ok(FetchItemResult {
-                dataset_type: "go".to_string(),
-                id: "go".to_string(),
-                format: None,
-                source: "go".to_string(),
-                action: "dry-run".to_string(),
-                project_path: options.no_cache.then(|| project_dir.to_string()),
-                cache_path: (!options.no_cache).then(|| cache_dir.to_string()),
-            });
-        }
-
-        let target_dir = if options.no_cache {
-            &project_dir
-        } else {
-            &cache_dir
-        };
-        let parent = target_dir
-            .parent()
-            .ok_or_else(|| KiraError::Filesystem("invalid cache dir".to_string()))?;
-        let temp_dir = tempfile::Builder::new()
-            .prefix("kira-bm-go")
-            .tempdir_in(parent.as_std_path())
-            .map_err(|err| KiraError::Filesystem(err.to_string()))?;
-        let temp_path = Utf8PathBuf::from_path_buf(temp_dir.path().to_path_buf())
-            .map_err(|_| KiraError::Filesystem("invalid temp dir".to_string()))?;
-
-        let obo_path = temp_path.join("go-basic.obo");
-        let obo_bytes = self.knowledge.download_go(obo_path.as_std_path())?;
-        let (version, release_date) = parse_go_header(&obo_bytes);
-        let meta = KnowledgeMetadataFile {
-            registry: "go".to_string(),
-            dataset_type: "go".to_string(),
-            version,
-            release_date,
-            source_urls: vec!["http://purl.obolibrary.org/obo/go/go-basic.obo".to_string()],
-            downloaded_at: iso_timestamp(),
-        };
-        let meta_path = temp_path.join("metadata.json");
-        let meta_bytes = serde_json::to_vec_pretty(&meta)
-            .map_err(|err| KiraError::Filesystem(err.to_string()))?;
-        fs::write(meta_path.as_std_path(), meta_bytes)
-            .map_err(|err| KiraError::Filesystem(err.to_string()))?;
-
-        atomic_rename_dir(temp_path.as_std_path(), target_dir.as_std_path())
-            .map_err(|err| KiraError::Filesystem(err.to_string()))?;
-
-        if options.no_cache {
-            let project_meta = self.build_metadata("go", "go", "go", None, project_dir.as_str());
-            Store::write_metadata(&self.store.project_metadata_path("go", "go"), &project_meta)?;
-        } else {
-            let cache_meta = self.build_metadata("go", "go", "go", None, cache_dir.as_str());
-            Store::write_metadata(&self.store.cache_metadata_path("go", "go"), &cache_meta)?;
-        }
-
-        Ok(FetchItemResult {
-            dataset_type: "go".to_string(),
-            id: "go".to_string(),
-            format: None,
-            source: "go".to_string(),
-            action: "download".to_string(),
-            project_path: options.no_cache.then(|| project_dir.to_string()),
-            cache_path: (!options.no_cache).then(|| cache_dir.to_string()),
+                version,
+                release_date,
+                source_urls: vec!["http://purl.obolibrary.org/obo/go/go-basic.obo".to_string()],
+                downloaded_at: iso_timestamp(),
+            })
         })
     }
 
@@ -1057,103 +1398,20 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
         options: FetchOptions,
         sink: &dyn ProgressSink,
     ) -> Result<FetchItemResult, KiraError> {
-        sink.event(ProgressEvent {
-            message: "phase=Resolve; kegg".to_string(),
-            elapsed: None,
-        });
-        if !options.dry_run {
-            if options.no_cache {
-                self.store.ensure_project_root()?;
-            } else {
-                self.store.ensure_cache_root()?;
-            }
-        }
-        let cache_dir = self.store.cache_kb_dir("kegg");
-        let project_dir = self.store.project_kb_dir("kegg");
-        if !options.force && self.store.cache_exists(&cache_dir) && !options.no_cache {
-            return Ok(FetchItemResult {
+        self.fetch_kb_simple(options, sink, "kegg", |client, dir| {
+            client.download_kegg_pathways(dir.join("pathway_list.txt").as_std_path())?;
+            client.download_kegg_pathway_links(dir.join("pathway_ko.txt").as_std_path())?;
+            Ok(KnowledgeMetadataFile {
+                registry: "kegg".to_string(),
                 dataset_type: "kegg".to_string(),
-                id: "kegg".to_string(),
-                format: None,
-                source: "kegg".to_string(),
-                action: "cache".to_string(),
-                project_path: None,
-                cache_path: Some(cache_dir.to_string()),
-            });
-        }
-        if options.dry_run {
-            return Ok(FetchItemResult {
-                dataset_type: "kegg".to_string(),
-                id: "kegg".to_string(),
-                format: None,
-                source: "kegg".to_string(),
-                action: "dry-run".to_string(),
-                project_path: options.no_cache.then(|| project_dir.to_string()),
-                cache_path: (!options.no_cache).then(|| cache_dir.to_string()),
-            });
-        }
-
-        let target_dir = if options.no_cache {
-            &project_dir
-        } else {
-            &cache_dir
-        };
-        let parent = target_dir
-            .parent()
-            .ok_or_else(|| KiraError::Filesystem("invalid cache dir".to_string()))?;
-        let temp_dir = tempfile::Builder::new()
-            .prefix("kira-bm-kegg")
-            .tempdir_in(parent.as_std_path())
-            .map_err(|err| KiraError::Filesystem(err.to_string()))?;
-        let temp_path = Utf8PathBuf::from_path_buf(temp_dir.path().to_path_buf())
-            .map_err(|_| KiraError::Filesystem("invalid temp dir".to_string()))?;
-
-        let list_path = temp_path.join("pathway_list.txt");
-        let link_path = temp_path.join("pathway_ko.txt");
-        self.knowledge
-            .download_kegg_pathways(list_path.as_std_path())?;
-        self.knowledge
-            .download_kegg_pathway_links(link_path.as_std_path())?;
-        let meta = KnowledgeMetadataFile {
-            registry: "kegg".to_string(),
-            dataset_type: "kegg".to_string(),
-            version: None,
-            release_date: None,
-            source_urls: vec![
-                "https://rest.kegg.jp/list/pathway".to_string(),
-                "https://rest.kegg.jp/link/pathway/ko".to_string(),
-            ],
-            downloaded_at: iso_timestamp(),
-        };
-        let meta_path = temp_path.join("metadata.json");
-        let meta_bytes = serde_json::to_vec_pretty(&meta)
-            .map_err(|err| KiraError::Filesystem(err.to_string()))?;
-        fs::write(meta_path.as_std_path(), meta_bytes)
-            .map_err(|err| KiraError::Filesystem(err.to_string()))?;
-
-        atomic_rename_dir(temp_path.as_std_path(), target_dir.as_std_path())
-            .map_err(|err| KiraError::Filesystem(err.to_string()))?;
-
-        if options.no_cache {
-            let project_meta =
-                self.build_metadata("kegg", "kegg", "kegg", None, project_dir.as_str());
-            Store::write_metadata(
-                &self.store.project_metadata_path("kegg", "kegg"),
-                &project_meta,
-            )?;
-        } else {
-            let cache_meta = self.build_metadata("kegg", "kegg", "kegg", None, cache_dir.as_str());
-            Store::write_metadata(&self.store.cache_metadata_path("kegg", "kegg"), &cache_meta)?;
-        }
-
-        Ok(FetchItemResult {
-            dataset_type: "kegg".to_string(),
-            id: "kegg".to_string(),
-            format: None,
-            source: "kegg".to_string(),
-            action: "download".to_string(),
-            project_path: options.no_cache.then(|| project_dir.to_string()),
-            cache_path: (!options.no_cache).then(|| cache_dir.to_string()),
+                version: None,
+                release_date: None,
+                source_urls: vec![
+                    "https://rest.kegg.jp/list/pathway".to_string(),
+                    "https://rest.kegg.jp/link/pathway/ko".to_string(),
+                ],
+                downloaded_at: iso_timestamp(),
+            })
         })
     }
 
@@ -1162,8 +1420,35 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
         options: FetchOptions,
         sink: &dyn ProgressSink,
     ) -> Result<FetchItemResult, KiraError> {
+        self.fetch_kb_simple(options, sink, "reactome", |client, dir| {
+            client.download_reactome_pathways(dir.join("ReactomePathways.txt").as_std_path())?;
+            client.download_reactome_mappings(dir.join("UniProt2Reactome.txt").as_std_path())?;
+            Ok(KnowledgeMetadataFile {
+                registry: "reactome".to_string(),
+                dataset_type: "reactome".to_string(),
+                version: None,
+                release_date: None,
+                source_urls: vec![
+                    "https://reactome.org/download/current/ReactomePathways.txt".to_string(),
+                    "https://reactome.org/download/current/UniProt2Reactome.txt".to_string(),
+                ],
+                downloaded_at: iso_timestamp(),
+            })
+        })
+    }
+
+    fn fetch_kb_simple<F>(
+        &self,
+        options: FetchOptions,
+        sink: &dyn ProgressSink,
+        name: &'static str,
+        download: F,
+    ) -> Result<FetchItemResult, KiraError>
+    where
+        F: FnOnce(&K, &Utf8Path) -> Result<KnowledgeMetadataFile, KiraError>,
+    {
         sink.event(ProgressEvent {
-            message: "phase=Resolve; reactome".to_string(),
+            message: format!("phase=Resolve; {name}"),
             elapsed: None,
         });
         if !options.dry_run {
@@ -1173,29 +1458,30 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
                 self.store.ensure_cache_root()?;
             }
         }
-        let cache_dir = self.store.cache_kb_dir("reactome");
-        let project_dir = self.store.project_kb_dir("reactome");
+        let cache_dir = self.store.cache_kb_dir(name);
+        let project_dir = self.store.project_kb_dir(name);
+
         if !options.force && self.store.cache_exists(&cache_dir) && !options.no_cache {
-            return Ok(FetchItemResult {
-                dataset_type: "reactome".to_string(),
-                id: "reactome".to_string(),
-                format: None,
-                source: "reactome".to_string(),
-                action: "cache".to_string(),
-                project_path: None,
-                cache_path: Some(cache_dir.to_string()),
-            });
+            return Ok(item_result(
+                name,
+                name,
+                None,
+                name,
+                "cache",
+                None,
+                Some(cache_dir.to_string()),
+            ));
         }
         if options.dry_run {
-            return Ok(FetchItemResult {
-                dataset_type: "reactome".to_string(),
-                id: "reactome".to_string(),
-                format: None,
-                source: "reactome".to_string(),
-                action: "dry-run".to_string(),
-                project_path: options.no_cache.then(|| project_dir.to_string()),
-                cache_path: (!options.no_cache).then(|| cache_dir.to_string()),
-            });
+            return Ok(item_result(
+                name,
+                name,
+                None,
+                name,
+                "dry-run",
+                options.no_cache.then(|| project_dir.to_string()),
+                (!options.no_cache).then(|| cache_dir.to_string()),
+            ));
         }
 
         let target_dir = if options.no_cache {
@@ -1206,69 +1492,42 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
         let parent = target_dir
             .parent()
             .ok_or_else(|| KiraError::Filesystem("invalid cache dir".to_string()))?;
+        fs::create_dir_all(parent.as_std_path())
+            .map_err(|err| KiraError::Filesystem(err.to_string()))?;
         let temp_dir = tempfile::Builder::new()
-            .prefix("kira-bm-reactome")
+            .prefix(&format!("kira-bm-{name}"))
             .tempdir_in(parent.as_std_path())
             .map_err(|err| KiraError::Filesystem(err.to_string()))?;
         let temp_path = Utf8PathBuf::from_path_buf(temp_dir.path().to_path_buf())
             .map_err(|_| KiraError::Filesystem("invalid temp dir".to_string()))?;
 
-        let pathways_path = temp_path.join("ReactomePathways.txt");
-        let mapping_path = temp_path.join("UniProt2Reactome.txt");
-        self.knowledge
-            .download_reactome_pathways(pathways_path.as_std_path())?;
-        self.knowledge
-            .download_reactome_mappings(mapping_path.as_std_path())?;
-        let meta = KnowledgeMetadataFile {
-            registry: "reactome".to_string(),
-            dataset_type: "reactome".to_string(),
-            version: None,
-            release_date: None,
-            source_urls: vec![
-                "https://reactome.org/download/current/ReactomePathways.txt".to_string(),
-                "https://reactome.org/download/current/UniProt2Reactome.txt".to_string(),
-            ],
-            downloaded_at: iso_timestamp(),
-        };
-        let meta_path = temp_path.join("metadata.json");
-        let meta_bytes = serde_json::to_vec_pretty(&meta)
-            .map_err(|err| KiraError::Filesystem(err.to_string()))?;
-        fs::write(meta_path.as_std_path(), meta_bytes)
+        let meta = download(&self.knowledge, &temp_path)?;
+        let meta_bytes =
+            serde_json::to_vec(&meta).map_err(|err| KiraError::Filesystem(err.to_string()))?;
+        fs::write(temp_path.join("metadata.json").as_std_path(), meta_bytes)
             .map_err(|err| KiraError::Filesystem(err.to_string()))?;
 
-        atomic_rename_dir(temp_path.as_std_path(), target_dir.as_std_path())
+        let kept = temp_dir.keep();
+        atomic_rename_dir(kept.as_path(), target_dir.as_std_path())
             .map_err(|err| KiraError::Filesystem(err.to_string()))?;
 
         if options.no_cache {
-            let project_meta = self.build_metadata(
-                "reactome",
-                "reactome",
-                "reactome",
-                None,
-                project_dir.as_str(),
-            );
-            Store::write_metadata(
-                &self.store.project_metadata_path("reactome", "reactome"),
-                &project_meta,
-            )?;
+            let meta = self.build_metadata(name, name, name, None, project_dir.as_str());
+            Store::write_metadata(&self.store.project_metadata_path(name, name), &meta)?;
         } else {
-            let cache_meta =
-                self.build_metadata("reactome", "reactome", "reactome", None, cache_dir.as_str());
-            Store::write_metadata(
-                &self.store.cache_metadata_path("reactome", "reactome"),
-                &cache_meta,
-            )?;
+            let meta = self.build_metadata(name, name, name, None, cache_dir.as_str());
+            Store::write_metadata(&self.store.cache_metadata_path(name, name), &meta)?;
         }
 
-        Ok(FetchItemResult {
-            dataset_type: "reactome".to_string(),
-            id: "reactome".to_string(),
-            format: None,
-            source: "reactome".to_string(),
-            action: "download".to_string(),
-            project_path: options.no_cache.then(|| project_dir.to_string()),
-            cache_path: (!options.no_cache).then(|| cache_dir.to_string()),
-        })
+        Ok(item_result(
+            name,
+            name,
+            None,
+            name,
+            "download",
+            options.no_cache.then(|| project_dir.to_string()),
+            (!options.no_cache).then(|| cache_dir.to_string()),
+        ))
     }
 
     fn fetch_protein(
@@ -1298,18 +1557,18 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
                 message: "phase=Store; already in project store".to_string(),
                 elapsed: None,
             });
-            return Ok(FetchItemResult {
-                dataset_type: "protein".to_string(),
-                id: id.as_str().to_string(),
-                format: Some(format.to_string()),
-                source: "rcsb".to_string(),
-                action: "project".to_string(),
-                project_path: Some(project_path.to_string()),
-                cache_path: cache_path
+            return Ok(item_result(
+                "protein",
+                id.as_str(),
+                Some(format.to_string()),
+                "rcsb",
+                "project",
+                Some(project_path.to_string()),
+                cache_path
                     .as_std_path()
                     .exists()
                     .then(|| cache_path.to_string()),
-            });
+            ));
         }
 
         if !options.force && self.store.cache_exists(&cache_path) {
@@ -1339,27 +1598,27 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
                     &meta,
                 )?;
             }
-            return Ok(FetchItemResult {
-                dataset_type: "protein".to_string(),
-                id: id.as_str().to_string(),
-                format: Some(format.to_string()),
-                source: "rcsb".to_string(),
-                action: "cache".to_string(),
-                project_path: Some(project_path.to_string()),
-                cache_path: Some(cache_path.to_string()),
-            });
+            return Ok(item_result(
+                "protein",
+                id.as_str(),
+                Some(format.to_string()),
+                "rcsb",
+                "cache",
+                Some(project_path.to_string()),
+                Some(cache_path.to_string()),
+            ));
         }
 
         if options.dry_run {
-            return Ok(FetchItemResult {
-                dataset_type: "protein".to_string(),
-                id: id.as_str().to_string(),
-                format: Some(format.to_string()),
-                source: "rcsb".to_string(),
-                action: "download".to_string(),
-                project_path: Some(project_path.to_string()),
-                cache_path: (!options.no_cache).then(|| cache_path.to_string()),
-            });
+            return Ok(item_result(
+                "protein",
+                id.as_str(),
+                Some(format.to_string()),
+                "rcsb",
+                "download",
+                Some(project_path.to_string()),
+                (!options.no_cache).then(|| cache_path.to_string()),
+            ));
         }
 
         let temp_dir = tempfile::Builder::new()
@@ -1393,9 +1652,9 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
             elapsed: None,
         });
         let meta_payload = RcsbMetadataFile::from(&rcsb_meta);
-        let meta_bytes = serde_json::to_vec_pretty(&meta_payload)
+        let meta_bytes = serde_json::to_vec(&meta_payload)
             .map_err(|err| KiraError::Filesystem(err.to_string()))?;
-        let raw_bytes = serde_json::to_vec_pretty(&rcsb_meta.raw_json)
+        let raw_bytes = serde_json::to_vec(&rcsb_meta.raw_json)
             .map_err(|err| KiraError::Filesystem(err.to_string()))?;
         std::fs::write(&temp_meta, &meta_bytes)
             .map_err(|err| KiraError::Filesystem(err.to_string()))?;
@@ -1446,15 +1705,15 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
             )?;
         }
 
-        Ok(FetchItemResult {
-            dataset_type: "protein".to_string(),
-            id: id.as_str().to_string(),
-            format: Some(format.to_string()),
-            source: "rcsb".to_string(),
-            action: "download".to_string(),
-            project_path: Some(project_path.to_string()),
-            cache_path: (!options.no_cache).then(|| cache_path.to_string()),
-        })
+        Ok(item_result(
+            "protein",
+            id.as_str(),
+            Some(format.to_string()),
+            "rcsb",
+            "download",
+            Some(project_path.to_string()),
+            (!options.no_cache).then(|| cache_path.to_string()),
+        ))
     }
 
     fn fetch_genome_with_include(
@@ -1481,18 +1740,18 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
                 message: "phase=Store; already in project store".to_string(),
                 elapsed: None,
             });
-            return Ok(FetchItemResult {
-                dataset_type: "genome".to_string(),
-                id: accession.as_str().to_string(),
-                format: None,
-                source: "ncbi".to_string(),
-                action: "project".to_string(),
-                project_path: Some(project_dir.to_string()),
-                cache_path: cache_dir
+            return Ok(item_result(
+                "genome",
+                accession.as_str(),
+                None,
+                "ncbi",
+                "project",
+                Some(project_dir.to_string()),
+                cache_dir
                     .as_std_path()
                     .exists()
                     .then(|| cache_dir.to_string()),
-            });
+            ));
         }
 
         if !options.force && self.store.cache_exists(&cache_dir) {
@@ -1516,27 +1775,27 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
                     &meta,
                 )?;
             }
-            return Ok(FetchItemResult {
-                dataset_type: "genome".to_string(),
-                id: accession.as_str().to_string(),
-                format: None,
-                source: "ncbi".to_string(),
-                action: "cache".to_string(),
-                project_path: Some(project_dir.to_string()),
-                cache_path: Some(cache_dir.to_string()),
-            });
+            return Ok(item_result(
+                "genome",
+                accession.as_str(),
+                None,
+                "ncbi",
+                "cache",
+                Some(project_dir.to_string()),
+                Some(cache_dir.to_string()),
+            ));
         }
 
         if options.dry_run {
-            return Ok(FetchItemResult {
-                dataset_type: "genome".to_string(),
-                id: accession.as_str().to_string(),
-                format: None,
-                source: "ncbi".to_string(),
-                action: "download".to_string(),
-                project_path: Some(project_dir.to_string()),
-                cache_path: (!options.no_cache).then(|| cache_dir.to_string()),
-            });
+            return Ok(item_result(
+                "genome",
+                accession.as_str(),
+                None,
+                "ncbi",
+                "download",
+                Some(project_dir.to_string()),
+                (!options.no_cache).then(|| cache_dir.to_string()),
+            ));
         }
 
         let temp_dir = tempfile::Builder::new()
@@ -1581,10 +1840,6 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
         fs::create_dir_all(&extract_dir).map_err(|err| KiraError::Filesystem(err.to_string()))?;
         crate::fs_util::extract_zip(&zip_path, &extract_dir)?;
 
-        if project_dir.as_std_path().exists() {
-            fs::remove_dir_all(project_dir.as_std_path())
-                .map_err(|err| KiraError::Filesystem(err.to_string()))?;
-        }
         if let Some(parent) = project_dir.parent() {
             fs::create_dir_all(parent.as_std_path())
                 .map_err(|err| KiraError::Filesystem(err.to_string()))?;
@@ -1624,15 +1879,15 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
             )?;
         }
 
-        Ok(FetchItemResult {
-            dataset_type: "genome".to_string(),
-            id: accession.as_str().to_string(),
-            format: None,
-            source: "ncbi".to_string(),
-            action: "download".to_string(),
-            project_path: Some(project_dir.to_string()),
-            cache_path: (!options.no_cache).then(|| cache_dir.to_string()),
-        })
+        Ok(item_result(
+            "genome",
+            accession.as_str(),
+            None,
+            "ncbi",
+            "download",
+            Some(project_dir.to_string()),
+            (!options.no_cache).then(|| cache_dir.to_string()),
+        ))
     }
 
     fn fetch_srr(
@@ -1660,18 +1915,18 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
                 message: "phase=Store; already in project store".to_string(),
                 elapsed: None,
             });
-            return Ok(FetchItemResult {
-                dataset_type: "srr".to_string(),
-                id: id.as_str().to_string(),
-                format: Some(format.to_string()),
-                source: "ncbi".to_string(),
-                action: "project".to_string(),
-                project_path: Some(project_dir.to_string()),
-                cache_path: cache_dir
+            return Ok(item_result(
+                "srr",
+                id.as_str(),
+                Some(format.to_string()),
+                "ncbi",
+                "project",
+                Some(project_dir.to_string()),
+                cache_dir
                     .as_std_path()
                     .exists()
                     .then(|| cache_dir.to_string()),
-            });
+            ));
         }
 
         if !options.force && self.store.cache_exists(&cache_dir) {
@@ -1693,27 +1948,27 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
                     &meta,
                 )?;
             }
-            return Ok(FetchItemResult {
-                dataset_type: "srr".to_string(),
-                id: id.as_str().to_string(),
-                format: Some(format.to_string()),
-                source: "ncbi".to_string(),
-                action: "cache".to_string(),
-                project_path: Some(project_dir.to_string()),
-                cache_path: Some(cache_dir.to_string()),
-            });
+            return Ok(item_result(
+                "srr",
+                id.as_str(),
+                Some(format.to_string()),
+                "ncbi",
+                "cache",
+                Some(project_dir.to_string()),
+                Some(cache_dir.to_string()),
+            ));
         }
 
         if options.dry_run {
-            return Ok(FetchItemResult {
-                dataset_type: "srr".to_string(),
-                id: id.as_str().to_string(),
-                format: Some(format.to_string()),
-                source: "ncbi".to_string(),
-                action: "download".to_string(),
-                project_path: Some(project_dir.to_string()),
-                cache_path: (!options.no_cache).then(|| cache_dir.to_string()),
-            });
+            return Ok(item_result(
+                "srr",
+                id.as_str(),
+                Some(format.to_string()),
+                "ncbi",
+                "download",
+                Some(project_dir.to_string()),
+                (!options.no_cache).then(|| cache_dir.to_string()),
+            ));
         }
 
         let temp_dir = tempfile::Builder::new()
@@ -1756,7 +2011,7 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
             SrrFormat::Fasta => {
                 let mut fasta_files = Vec::new();
                 for fastq in &normalized_fastq {
-                    let fasta = replace_ext(fastq, "fasta")?;
+                    let fasta = replace_ext(fastq, "fasta");
                     fastq_to_fasta(fastq, &fasta)?;
                     fasta_files.push(fasta);
                 }
@@ -1772,12 +2027,12 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
         for file in &output_files {
             let utf8 = Utf8PathBuf::from_path_buf(file.to_path_buf())
                 .map_err(|_| KiraError::Filesystem("non-utf8 file path in dataset".to_string()))?;
-            let target = project_dir.join(
-                file.file_name()
-                    .ok_or_else(|| KiraError::Filesystem("invalid SRR output file".to_string()))?
-                    .to_string_lossy()
-                    .to_string(),
-            );
+            let name = file
+                .file_name()
+                .ok_or_else(|| KiraError::Filesystem("invalid SRR output file".to_string()))?
+                .to_string_lossy()
+                .into_owned();
+            let target = project_dir.join(name);
             Store::copy_file_atomic(&utf8, &target)?;
         }
 
@@ -1795,7 +2050,7 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
                     normalized_fastq
                         .iter()
                         .filter_map(|path| {
-                            path.file_name().map(|n| n.to_string_lossy().to_string())
+                            path.file_name().map(|n| n.to_string_lossy().into_owned())
                         })
                         .collect(),
                 )
@@ -1832,15 +2087,15 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
             Store::write_metadata(&self.store.cache_metadata_path("srr", id.as_str()), &meta)?;
         }
 
-        Ok(FetchItemResult {
-            dataset_type: "srr".to_string(),
-            id: id.as_str().to_string(),
-            format: Some(format.to_string()),
-            source: "ncbi".to_string(),
-            action: "download".to_string(),
-            project_path: Some(project_dir.to_string()),
-            cache_path: (!options.no_cache).then(|| cache_dir.to_string()),
-        })
+        Ok(item_result(
+            "srr",
+            id.as_str(),
+            Some(format.to_string()),
+            "ncbi",
+            "download",
+            Some(project_dir.to_string()),
+            (!options.no_cache).then(|| cache_dir.to_string()),
+        ))
     }
 
     fn fetch_uniprot(
@@ -1866,18 +2121,18 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
                 message: "phase=Store; already in project store".to_string(),
                 elapsed: None,
             });
-            return Ok(FetchItemResult {
-                dataset_type: "uniprot".to_string(),
-                id: id.as_str().to_string(),
-                format: None,
-                source: "uniprot".to_string(),
-                action: "project".to_string(),
-                project_path: Some(project_dir.to_string()),
-                cache_path: cache_dir
+            return Ok(item_result(
+                "uniprot",
+                id.as_str(),
+                None,
+                "uniprot",
+                "project",
+                Some(project_dir.to_string()),
+                cache_dir
                     .as_std_path()
                     .exists()
                     .then(|| cache_dir.to_string()),
-            });
+            ));
         }
 
         if !options.force && self.store.cache_exists(&cache_dir) {
@@ -1899,27 +2154,27 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
                     &meta,
                 )?;
             }
-            return Ok(FetchItemResult {
-                dataset_type: "uniprot".to_string(),
-                id: id.as_str().to_string(),
-                format: None,
-                source: "uniprot".to_string(),
-                action: "cache".to_string(),
-                project_path: Some(project_dir.to_string()),
-                cache_path: Some(cache_dir.to_string()),
-            });
+            return Ok(item_result(
+                "uniprot",
+                id.as_str(),
+                None,
+                "uniprot",
+                "cache",
+                Some(project_dir.to_string()),
+                Some(cache_dir.to_string()),
+            ));
         }
 
         if options.dry_run {
-            return Ok(FetchItemResult {
-                dataset_type: "uniprot".to_string(),
-                id: id.as_str().to_string(),
-                format: None,
-                source: "uniprot".to_string(),
-                action: "download".to_string(),
-                project_path: Some(project_dir.to_string()),
-                cache_path: (!options.no_cache).then(|| cache_dir.to_string()),
-            });
+            return Ok(item_result(
+                "uniprot",
+                id.as_str(),
+                None,
+                "uniprot",
+                "download",
+                Some(project_dir.to_string()),
+                (!options.no_cache).then(|| cache_dir.to_string()),
+            ));
         }
 
         let temp_dir = tempfile::Builder::new()
@@ -1955,12 +2210,12 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
             .map_err(|err| KiraError::Filesystem(err.to_string()))?;
 
         let meta_path = staging_dir.join("metadata.json");
-        let meta_bytes = serde_json::to_vec_pretty(&record.metadata)
+        let meta_bytes = serde_json::to_vec(&record.metadata)
             .map_err(|err| KiraError::Filesystem(err.to_string()))?;
         fs::write(&meta_path, &meta_bytes).map_err(|err| KiraError::Filesystem(err.to_string()))?;
 
         let raw_path = staging_dir.join("raw.json");
-        let raw_bytes = serde_json::to_vec_pretty(&record.raw_json)
+        let raw_bytes = serde_json::to_vec(&record.raw_json)
             .map_err(|err| KiraError::Filesystem(err.to_string()))?;
         fs::write(&raw_path, &raw_bytes).map_err(|err| KiraError::Filesystem(err.to_string()))?;
 
@@ -1989,15 +2244,15 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
             )?;
         }
 
-        Ok(FetchItemResult {
-            dataset_type: "uniprot".to_string(),
-            id: id.as_str().to_string(),
-            format: None,
-            source: "uniprot".to_string(),
-            action: "download".to_string(),
-            project_path: Some(project_dir.to_string()),
-            cache_path: (!options.no_cache).then(|| cache_dir.to_string()),
-        })
+        Ok(item_result(
+            "uniprot",
+            id.as_str(),
+            None,
+            "uniprot",
+            "download",
+            Some(project_dir.to_string()),
+            (!options.no_cache).then(|| cache_dir.to_string()),
+        ))
     }
 
     fn build_metadata(
@@ -2020,8 +2275,86 @@ impl<N: NcbiClient, R: RcsbClient, S: SrrClient, U: UniprotClient, G: GeoClient,
     }
 }
 
+impl
+    App<
+        crate::ncbi::NcbiHttpClient,
+        crate::rcsb::RcsbHttpClient,
+        crate::srr::SystemSrrClient,
+        crate::uniprot::UniprotHttpClient,
+        crate::geo::GeoHttpClient,
+        crate::knowledge::KnowledgeHttpClient,
+        crate::providers::alphafold::AlphafoldHttpClient,
+        crate::providers::ensembl::EnsemblHttpClient,
+        crate::providers::pfam::PfamHttpClient,
+        crate::providers::ena::EnaHttpClient,
+    >
+{
+    pub fn with_default_http_providers(store: Store) -> Result<Self, KiraError> {
+        let ncbi = crate::ncbi::NcbiHttpClient::new()?;
+        let rcsb = crate::rcsb::RcsbHttpClient::new()?;
+        let srr = crate::srr::SystemSrrClient::new();
+        let uniprot = crate::uniprot::UniprotHttpClient::new()?;
+        let geo = crate::geo::GeoHttpClient::new()?;
+        let knowledge = crate::knowledge::KnowledgeHttpClient::new()?;
+        let alphafold = crate::providers::alphafold::AlphafoldHttpClient::new()?;
+        let ensembl = crate::providers::ensembl::EnsemblHttpClient::new()?;
+        let pfam = crate::providers::pfam::PfamHttpClient::new()?;
+        let ena = crate::providers::ena::EnaHttpClient::new()?;
+        Ok(Self::new(store, ncbi, rcsb, srr, uniprot, geo, knowledge)
+            .with_alphafold(alphafold)
+            .with_ensembl(ensembl)
+            .with_pfam(pfam)
+            .with_ena(ena))
+    }
+}
+
 fn iso_timestamp() -> String {
     chrono::Utc::now().to_rfc3339()
+}
+
+fn info_key(specifier: &DatasetSpecifier) -> (String, String) {
+    let dataset_type = specifier.dataset_type().to_string();
+    let id = match specifier {
+        DatasetSpecifier::Protein(id) => id.as_str().to_string(),
+        DatasetSpecifier::Genome(acc) => acc.as_str().to_string(),
+        DatasetSpecifier::Srr(id) => id.as_str().to_string(),
+        DatasetSpecifier::Uniprot(id) => id.as_str().to_string(),
+        DatasetSpecifier::Doi(id) => id.as_str().to_string(),
+        DatasetSpecifier::Expression(id) => id.as_str().to_string(),
+        DatasetSpecifier::Expression10x(id) => id.as_str().to_string(),
+        DatasetSpecifier::Alphafold(id) => id.as_str().to_string(),
+        DatasetSpecifier::Ensembl(spec) => spec.as_canonical(),
+        DatasetSpecifier::Pfam(id) => id.as_str().to_string(),
+        DatasetSpecifier::Go => "go".to_string(),
+        DatasetSpecifier::Kegg => "kegg".to_string(),
+        DatasetSpecifier::Reactome => "reactome".to_string(),
+    };
+    (dataset_type, id)
+}
+
+fn read_metadata_file(path: &std::path::Path) -> Option<Metadata> {
+    let content = std::fs::read_to_string(path).ok()?;
+    serde_json::from_str::<Metadata>(&content).ok()
+}
+
+fn item_result(
+    dataset_type: &str,
+    id: &str,
+    format: Option<String>,
+    source: &str,
+    action: &str,
+    project_path: Option<String>,
+    cache_path: Option<String>,
+) -> FetchItemResult {
+    FetchItemResult {
+        dataset_type: dataset_type.to_string(),
+        id: id.to_string(),
+        format,
+        source: source.to_string(),
+        action: action.to_string(),
+        project_path,
+        cache_path,
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -2059,7 +2392,7 @@ struct ExpressionMetadataFile {
 }
 
 #[derive(Debug, Serialize)]
-struct KnowledgeMetadataFile {
+pub struct KnowledgeMetadataFile {
     registry: String,
     #[serde(rename = "type")]
     dataset_type: String,
@@ -2113,8 +2446,8 @@ struct SrrMetadataFile {
 
 fn write_srr_metadata(dir: &Utf8PathBuf, metadata: &SrrMetadataFile) -> Result<(), KiraError> {
     let path = dir.join("metadata.json");
-    let content = serde_json::to_vec_pretty(metadata)
-        .map_err(|err| KiraError::Filesystem(err.to_string()))?;
+    let content =
+        serde_json::to_vec(metadata).map_err(|err| KiraError::Filesystem(err.to_string()))?;
     Store::write_bytes_atomic(&path, &content)
 }
 
@@ -2134,7 +2467,7 @@ fn normalize_fastq_files(
     let mut outputs = Vec::new();
     if paired {
         let first = sorted
-            .get(0)
+            .first()
             .ok_or_else(|| KiraError::Filesystem("missing paired FASTQ file 1".to_string()))?;
         let second = sorted
             .get(1)
@@ -2147,7 +2480,7 @@ fn normalize_fastq_files(
         outputs.push(out2);
     } else {
         let first = sorted
-            .get(0)
+            .first()
             .ok_or_else(|| KiraError::Filesystem("missing FASTQ file".to_string()))?;
         let out = out_dir.join("reads.fastq");
         fs::copy(first, &out).map_err(|err| KiraError::Filesystem(err.to_string()))?;
@@ -2160,85 +2493,59 @@ fn detect_paired_fastq(files: &[std::path::PathBuf]) -> bool {
     let mut has_1 = false;
     let mut has_2 = false;
     for file in files {
-        if let Some(name) = file.file_name().and_then(|n| n.to_str()) {
-            if name.contains("_1") {
-                has_1 = true;
-            }
-            if name.contains("_2") {
-                has_2 = true;
-            }
+        let Some(stem) = file.file_stem().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if stem.ends_with("_1") {
+            has_1 = true;
+        }
+        if stem.ends_with("_2") {
+            has_2 = true;
         }
     }
     has_1 && has_2
 }
 
-fn replace_ext(path: &std::path::Path, ext: &str) -> Result<std::path::PathBuf, KiraError> {
+fn replace_ext(path: &std::path::Path, ext: &str) -> std::path::PathBuf {
     let mut new = path.to_path_buf();
     new.set_extension(ext);
-    Ok(new)
+    new
 }
 
 fn load_uniprot_details(project: Option<&Metadata>, cache: Option<&Metadata>) -> Option<Value> {
-    let paths = [
-        project.and_then(|meta| Some(meta.resolved_path.clone())),
-        cache.and_then(|meta| Some(meta.resolved_path.clone())),
-    ];
-    for path in paths.into_iter().flatten() {
-        let meta_path = std::path::Path::new(&path).join("metadata.json");
-        if let Ok(content) = std::fs::read_to_string(&meta_path) {
-            if let Ok(value) = serde_json::from_str::<Value>(&content) {
-                return Some(value);
-            }
-        }
-    }
-    None
+    load_json_from_paths(project, cache, |base| base.join("metadata.json"))
 }
 
 fn load_doi_details(project: Option<&Metadata>, cache: Option<&Metadata>) -> Option<Value> {
-    let paths = [
-        project.and_then(|meta| Some(meta.resolved_path.clone())),
-        cache.and_then(|meta| Some(meta.resolved_path.clone())),
-    ];
-    for path in paths.into_iter().flatten() {
-        let meta_path = std::path::Path::new(&path).join("doi_resolution.json");
-        if let Ok(content) = std::fs::read_to_string(&meta_path) {
-            if let Ok(value) = serde_json::from_str::<Value>(&content) {
-                return Some(value);
-            }
-        }
-    }
-    None
+    load_json_from_paths(project, cache, |base| base.join("doi_resolution.json"))
 }
 
 fn load_expression_details(project: Option<&Metadata>, cache: Option<&Metadata>) -> Option<Value> {
-    let paths = [
-        project.and_then(|meta| Some(meta.resolved_path.clone())),
-        cache.and_then(|meta| Some(meta.resolved_path.clone())),
-    ];
-    for path in paths.into_iter().flatten() {
-        let meta_path = std::path::Path::new(&path)
-            .join("metadata")
-            .join("metadata.json");
-        if let Ok(content) = std::fs::read_to_string(&meta_path) {
-            if let Ok(value) = serde_json::from_str::<Value>(&content) {
-                return Some(value);
-            }
-        }
-    }
-    None
+    load_json_from_paths(project, cache, |base| {
+        base.join("metadata").join("metadata.json")
+    })
 }
 
 fn load_kb_details(project: Option<&Metadata>, cache: Option<&Metadata>) -> Option<Value> {
-    let paths = [
-        project.and_then(|meta| Some(meta.resolved_path.clone())),
-        cache.and_then(|meta| Some(meta.resolved_path.clone())),
-    ];
-    for path in paths.into_iter().flatten() {
-        let meta_path = std::path::Path::new(&path).join("metadata.json");
-        if let Ok(content) = std::fs::read_to_string(&meta_path) {
-            if let Ok(value) = serde_json::from_str::<Value>(&content) {
-                return Some(value);
-            }
+    load_json_from_paths(project, cache, |base| base.join("metadata.json"))
+}
+
+fn load_json_from_paths<F>(
+    project: Option<&Metadata>,
+    cache: Option<&Metadata>,
+    locator: F,
+) -> Option<Value>
+where
+    F: Fn(&std::path::Path) -> std::path::PathBuf,
+{
+    let candidates = [project, cache];
+    for meta in candidates.iter().copied().flatten() {
+        let base = std::path::Path::new(&meta.resolved_path);
+        let path = locator(base);
+        if let Ok(content) = std::fs::read_to_string(&path)
+            && let Ok(value) = serde_json::from_str::<Value>(&content)
+        {
+            return Some(value);
         }
     }
     None
@@ -2309,13 +2616,12 @@ fn read_doi_resolution(path: &Utf8PathBuf) -> Result<DoiResolution, KiraError> {
 }
 
 fn write_doi_resolution(path: &Utf8PathBuf, value: &DoiResolution) -> Result<(), KiraError> {
-    let bytes =
-        serde_json::to_vec_pretty(value).map_err(|err| KiraError::Filesystem(err.to_string()))?;
+    let bytes = serde_json::to_vec(value).map_err(|err| KiraError::Filesystem(err.to_string()))?;
     Store::write_bytes_atomic(path, &bytes)
 }
 
 fn parse_protein_format(value: &str) -> Option<ProteinFormat> {
-    match value.to_lowercase().as_str() {
+    match value.to_ascii_lowercase().as_str() {
         "cif" => Some(ProteinFormat::Cif),
         "pdb" => Some(ProteinFormat::Pdb),
         "bcif" => Some(ProteinFormat::Bcif),
@@ -2330,13 +2636,11 @@ fn load_srr_settings(path: &str) -> (Option<SrrFormat>, Option<bool>) {
         paired: Option<bool>,
     }
     let meta_path = std::path::Path::new(path).join("metadata.json");
-    let content = match std::fs::read_to_string(&meta_path) {
-        Ok(value) => value,
-        Err(_) => return (None, None),
+    let Ok(content) = std::fs::read_to_string(&meta_path) else {
+        return (None, None);
     };
-    let parsed: SrrMeta = match serde_json::from_str(&content) {
-        Ok(value) => value,
-        Err(_) => return (None, None),
+    let Ok(parsed) = serde_json::from_str::<SrrMeta>(&content) else {
+        return (None, None);
     };
     (parsed.format, parsed.paired)
 }
@@ -2344,39 +2648,93 @@ fn load_srr_settings(path: &str) -> (Option<SrrFormat>, Option<bool>) {
 fn write_config_atomic(path: &std::path::Path, config: &Config) -> Result<(), KiraError> {
     let payload =
         serde_json::to_vec_pretty(config).map_err(|err| KiraError::Filesystem(err.to_string()))?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, &payload).map_err(|err| KiraError::Filesystem(err.to_string()))?;
-    std::fs::rename(&tmp, path).map_err(|err| KiraError::Filesystem(err.to_string()))?;
+    let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".kira-bm-cfg-")
+        .tempfile_in(parent)
+        .map_err(|err| KiraError::Filesystem(err.to_string()))?;
+    tmp.write_all(&payload)
+        .map_err(|err| KiraError::Filesystem(err.to_string()))?;
+    tmp.as_file()
+        .sync_data()
+        .map_err(|err| KiraError::Filesystem(err.to_string()))?;
+    tmp.persist(path)
+        .map_err(|err| KiraError::Filesystem(err.to_string()))?;
     Ok(())
 }
 
 fn fastq_to_fasta(input: &std::path::Path, output: &std::path::Path) -> Result<(), KiraError> {
-    let content =
-        std::fs::read_to_string(input).map_err(|err| KiraError::Filesystem(err.to_string()))?;
-    let mut out = String::new();
-    let mut lines = content.lines();
-    loop {
-        let header = match lines.next() {
-            Some(value) => value,
-            None => break,
-        };
-        let seq = lines.next().ok_or_else(|| {
-            KiraError::SrrConversion("invalid FASTQ: missing sequence".to_string())
-        })?;
-        let _plus = lines.next().ok_or_else(|| {
-            KiraError::SrrConversion("invalid FASTQ: missing plus line".to_string())
-        })?;
-        let _qual = lines.next().ok_or_else(|| {
-            KiraError::SrrConversion("invalid FASTQ: missing quality".to_string())
-        })?;
+    let in_file = fs::File::open(input).map_err(|err| KiraError::Filesystem(err.to_string()))?;
+    let mut reader = BufReader::with_capacity(64 * 1024, in_file);
+    let out_file =
+        fs::File::create(output).map_err(|err| KiraError::Filesystem(err.to_string()))?;
+    let mut writer = BufWriter::with_capacity(64 * 1024, out_file);
 
-        let header = header.strip_prefix('@').unwrap_or(header);
-        out.push('>');
-        out.push_str(header);
-        out.push('\n');
-        out.push_str(seq);
-        out.push('\n');
+    let mut header = String::new();
+    let mut seq = String::new();
+    let mut plus = String::new();
+    let mut qual = String::new();
+
+    loop {
+        header.clear();
+        let n = reader
+            .read_line(&mut header)
+            .map_err(|err| KiraError::Filesystem(err.to_string()))?;
+        if n == 0 {
+            break;
+        }
+        seq.clear();
+        if reader
+            .read_line(&mut seq)
+            .map_err(|err| KiraError::Filesystem(err.to_string()))?
+            == 0
+        {
+            return Err(KiraError::SrrConversion(
+                "invalid FASTQ: missing sequence".to_string(),
+            ));
+        }
+        plus.clear();
+        if reader
+            .read_line(&mut plus)
+            .map_err(|err| KiraError::Filesystem(err.to_string()))?
+            == 0
+        {
+            return Err(KiraError::SrrConversion(
+                "invalid FASTQ: missing plus line".to_string(),
+            ));
+        }
+        qual.clear();
+        if reader
+            .read_line(&mut qual)
+            .map_err(|err| KiraError::Filesystem(err.to_string()))?
+            == 0
+        {
+            return Err(KiraError::SrrConversion(
+                "invalid FASTQ: missing quality".to_string(),
+            ));
+        }
+
+        let trimmed_header = header.trim_end_matches(['\r', '\n']);
+        let body = trimmed_header.strip_prefix('@').unwrap_or(trimmed_header);
+        writer
+            .write_all(b">")
+            .map_err(|err| KiraError::Filesystem(err.to_string()))?;
+        writer
+            .write_all(body.as_bytes())
+            .map_err(|err| KiraError::Filesystem(err.to_string()))?;
+        writer
+            .write_all(b"\n")
+            .map_err(|err| KiraError::Filesystem(err.to_string()))?;
+        let seq_trimmed = seq.trim_end_matches(['\r', '\n']);
+        writer
+            .write_all(seq_trimmed.as_bytes())
+            .map_err(|err| KiraError::Filesystem(err.to_string()))?;
+        writer
+            .write_all(b"\n")
+            .map_err(|err| KiraError::Filesystem(err.to_string()))?;
     }
-    std::fs::write(output, out).map_err(|err| KiraError::Filesystem(err.to_string()))?;
+    writer
+        .flush()
+        .map_err(|err| KiraError::Filesystem(err.to_string()))?;
     Ok(())
 }

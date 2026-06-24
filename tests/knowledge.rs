@@ -144,7 +144,7 @@ fn go_fetch_reuses_cache() {
     let cache = camino::Utf8PathBuf::from_path_buf(temp.path().join("cache")).unwrap();
     let store = Store::new_with_paths(project, cache);
 
-    let app = App::new(
+    let app = App::<DummyNcbi, DummyRcsb, DummySrr, DummyUniprot, DummyGeo, DummyKnowledge>::new(
         store,
         DummyNcbi,
         DummyRcsb,

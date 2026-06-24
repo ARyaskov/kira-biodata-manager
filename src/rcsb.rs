@@ -1,6 +1,5 @@
 use std::fs::File;
 use std::path::Path;
-use std::thread;
 use std::time::Duration;
 
 use reqwest::blocking::Client;
@@ -10,6 +9,7 @@ use serde_json::Value;
 
 use crate::domain::{ProteinFormat, ProteinId};
 use crate::error::KiraError;
+use crate::utils::send_with_retries;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RcsbMetadata {
@@ -81,42 +81,6 @@ impl RcsbHttpClient {
             .unwrap_or_else(|_| "RCSB request failed".to_string());
         Err(KiraError::RcsbStatus { status, message })
     }
-
-    fn send_with_retries<F>(
-        &self,
-        mut make_req: F,
-    ) -> Result<reqwest::blocking::Response, KiraError>
-    where
-        F: FnMut() -> reqwest::blocking::RequestBuilder,
-    {
-        const MAX_RETRIES: usize = 3;
-        const BASE_DELAY_MS: u64 = 200;
-        let mut attempt = 0usize;
-        loop {
-            let response = make_req().send();
-            match response {
-                Ok(resp) => {
-                    let status = resp.status().as_u16();
-                    if attempt < MAX_RETRIES && is_retryable_status(status) {
-                        let delay = BASE_DELAY_MS * (attempt as u64 + 1);
-                        thread::sleep(Duration::from_millis(delay));
-                        attempt += 1;
-                        continue;
-                    }
-                    return Ok(resp);
-                }
-                Err(err) => {
-                    if attempt < MAX_RETRIES && is_retryable_error(&err) {
-                        let delay = BASE_DELAY_MS * (attempt as u64 + 1);
-                        thread::sleep(Duration::from_millis(delay));
-                        attempt += 1;
-                        continue;
-                    }
-                    return Err(KiraError::RcsbHttp(err.to_string()));
-                }
-            }
-        }
-    }
 }
 
 impl RcsbClient for RcsbHttpClient {
@@ -127,7 +91,7 @@ impl RcsbClient for RcsbHttpClient {
         destination: &Path,
     ) -> Result<(), KiraError> {
         let url = Self::structure_url(id, format);
-        let response = self.send_with_retries(|| self.client.get(&url))?;
+        let response = send_with_retries(|| self.client.get(&url), KiraError::RcsbHttp)?;
         let mut response = Self::handle_status(response)?;
         let mut file =
             File::create(destination).map_err(|err| KiraError::Filesystem(err.to_string()))?;
@@ -138,40 +102,31 @@ impl RcsbClient for RcsbHttpClient {
 
     fn fetch_metadata(&self, id: &ProteinId) -> Result<RcsbMetadata, KiraError> {
         let url = Self::metadata_url(id);
-        let response = self.send_with_retries(|| self.client.get(&url))?;
+        let response = send_with_retries(|| self.client.get(&url), KiraError::RcsbHttp)?;
         let response = Self::handle_status(response)?;
         let raw_json: Value = response
             .json()
             .map_err(|err| KiraError::RcsbHttp(err.to_string()))?;
 
         let title = raw_json
-            .get("struct")
-            .and_then(|value| value.get("title"))
-            .and_then(|value| value.as_str())
-            .map(|value| value.to_string());
+            .pointer("/struct/title")
+            .and_then(|v| v.as_str())
+            .map(|v| v.to_string());
         let experimental_method = raw_json
-            .get("exptl")
-            .and_then(|value| value.as_array())
-            .and_then(|array| array.first())
-            .and_then(|value| value.get("method"))
-            .and_then(|value| value.as_str())
-            .map(|value| value.to_string());
+            .pointer("/exptl/0/method")
+            .and_then(|v| v.as_str())
+            .map(|v| v.to_string());
         let resolution = raw_json
-            .get("rcsb_entry_info")
-            .and_then(|value| value.get("resolution_combined"))
-            .and_then(|value| value.as_array())
-            .and_then(|array| array.first())
-            .and_then(|value| value.as_f64());
+            .pointer("/rcsb_entry_info/resolution_combined/0")
+            .and_then(|v| v.as_f64());
         let deposition_date = raw_json
-            .get("rcsb_accession_info")
-            .and_then(|value| value.get("deposit_date"))
-            .and_then(|value| value.as_str())
-            .map(|value| value.to_string());
+            .pointer("/rcsb_accession_info/deposit_date")
+            .and_then(|v| v.as_str())
+            .map(|v| v.to_string());
         let release_date = raw_json
-            .get("rcsb_accession_info")
-            .and_then(|value| value.get("initial_release_date"))
-            .and_then(|value| value.as_str())
-            .map(|value| value.to_string());
+            .pointer("/rcsb_accession_info/initial_release_date")
+            .and_then(|v| v.as_str())
+            .map(|v| v.to_string());
 
         Ok(RcsbMetadata {
             registry: "rcsb".to_string(),
@@ -186,12 +141,4 @@ impl RcsbClient for RcsbHttpClient {
             raw_json,
         })
     }
-}
-
-fn is_retryable_status(status: u16) -> bool {
-    matches!(status, 429 | 500 | 502 | 503 | 504)
-}
-
-fn is_retryable_error(err: &reqwest::Error) -> bool {
-    err.is_timeout() || err.is_connect() || err.is_request()
 }

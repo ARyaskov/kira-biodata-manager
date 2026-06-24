@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::Read;
+use std::io::{BufWriter, Read};
 use std::path::Path;
 use std::time::Duration;
 
@@ -63,9 +63,14 @@ impl GeoHttpClient {
                 .unwrap_or_else(|_| "GEO request failed".to_string());
             return Err(KiraError::GeoStatus { status, message });
         }
-        let mut file =
+        if let Some(parent) = destination.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|err| KiraError::Filesystem(err.to_string()))?;
+        }
+        let file =
             File::create(destination).map_err(|err| KiraError::Filesystem(err.to_string()))?;
-        std::io::copy(&mut response, &mut file)
+        let mut writer = BufWriter::new(file);
+        std::io::copy(&mut response, &mut writer)
             .map_err(|err| KiraError::Filesystem(err.to_string()))?;
         Ok(())
     }
@@ -86,10 +91,7 @@ impl GeoClient for GeoHttpClient {
                 .unwrap_or_else(|_| "GEO request failed".to_string());
             return Err(KiraError::GeoStatus { status, message });
         }
-        let bytes = response
-            .bytes()
-            .map_err(|err| KiraError::GeoHttp(err.to_string()))?;
-        let mut decoder = GzDecoder::new(bytes.as_ref());
+        let mut decoder = GzDecoder::new(response);
         let mut text = String::new();
         decoder
             .read_to_string(&mut text)
@@ -111,12 +113,14 @@ impl GeoClient for GeoHttpClient {
 pub fn extract_supplementary_urls(soft_text: &str) -> Vec<String> {
     let mut urls = Vec::new();
     for line in soft_text.lines() {
-        if !line.contains("supplementary_file") {
+        if !(line.starts_with("!Series_supplementary_file")
+            || line.starts_with("!Sample_supplementary_file"))
+        {
             continue;
         }
         if let Some((_, value)) = line.split_once('=') {
             let url = value.trim();
-            if !url.is_empty() {
+            if !url.is_empty() && url != "NONE" {
                 urls.push(url.to_string());
             }
         }
@@ -126,15 +130,14 @@ pub fn extract_supplementary_urls(soft_text: &str) -> Vec<String> {
 
 pub fn extract_organism(soft_text: &str) -> Option<String> {
     for line in soft_text.lines() {
-        if line.starts_with("!Series_organism_ch1")
+        if (line.starts_with("!Series_organism_ch1")
             || line.starts_with("!Series_organism")
-            || line.starts_with("!Sample_organism_ch1")
+            || line.starts_with("!Sample_organism_ch1"))
+            && let Some((_, value)) = line.split_once('=')
         {
-            if let Some((_, value)) = line.split_once('=') {
-                let value = value.trim();
-                if !value.is_empty() {
-                    return Some(value.to_string());
-                }
+            let value = value.trim();
+            if !value.is_empty() {
+                return Some(value.to_string());
             }
         }
     }

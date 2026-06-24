@@ -2,10 +2,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use serde::Serialize;
+use walkdir::WalkDir;
+
 use crate::domain::SrrId;
 use crate::error::KiraError;
 use crate::fs_util;
-use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ToolInfo {
@@ -29,7 +31,7 @@ pub enum SrrToolStatus {
     Missing { message: String },
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct SystemSrrClient {
     datasets: Option<PathBuf>,
     prefetch: Option<PathBuf>,
@@ -39,24 +41,27 @@ pub struct SystemSrrClient {
 impl SystemSrrClient {
     pub fn new() -> Self {
         Self {
-            datasets: find_in_path("datasets"),
-            prefetch: find_in_path("prefetch"),
-            fasterq_dump: find_in_path("fasterq-dump"),
+            datasets: which::which("datasets").ok(),
+            prefetch: which::which("prefetch").ok(),
+            fasterq_dump: which::which("fasterq-dump").ok(),
         }
     }
 
     pub fn tool_status(&self) -> SrrToolStatus {
+        let mut missing = Vec::new();
         if self.fasterq_dump.is_none() {
-            return SrrToolStatus::Missing {
-                message: "missing fasterq-dump (SRA Toolkit)".to_string(),
-            };
+            missing.push("fasterq-dump (SRA Toolkit)");
         }
         if self.datasets.is_none() && self.prefetch.is_none() {
-            return SrrToolStatus::Missing {
-                message: "missing prefetch or datasets (SRA download tool)".to_string(),
-            };
+            missing.push("prefetch or datasets (SRA download tool)");
         }
-        SrrToolStatus::Ready
+        if missing.is_empty() {
+            SrrToolStatus::Ready
+        } else {
+            SrrToolStatus::Missing {
+                message: format!("missing {}", missing.join(", ")),
+            }
+        }
     }
 
     fn require_fasterq(&self) -> Result<&PathBuf, KiraError> {
@@ -130,10 +135,16 @@ impl SystemSrrClient {
         out_dir: &Path,
     ) -> Result<Vec<PathBuf>, KiraError> {
         let fasterq = self.require_fasterq()?;
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(16);
         let mut args = vec![
             sra_path.to_string_lossy().to_string(),
             "--outdir".to_string(),
             out_dir.to_string_lossy().to_string(),
+            "--threads".to_string(),
+            threads.to_string(),
         ];
         if paired {
             args.push("--split-files".to_string());
@@ -153,7 +164,7 @@ impl SrrClient for SystemSrrClient {
         fs::create_dir_all(destination_dir)
             .map_err(|err| KiraError::Filesystem(err.to_string()))?;
 
-        if let Some(_) = self.datasets {
+        if self.datasets.is_some() {
             let zip_path = destination_dir.join(format!("{}.zip", id.as_str()));
             self.datasets_download(id, &zip_path)?;
             if zip_path.exists() {
@@ -190,21 +201,6 @@ impl SrrClient for SystemSrrClient {
     }
 }
 
-fn find_in_path(name: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for path in std::env::split_paths(&path_var) {
-        let exe = path.join(format!("{name}.exe"));
-        if exe.exists() {
-            return Some(exe);
-        }
-        let plain = path.join(name);
-        if plain.exists() {
-            return Some(plain);
-        }
-    }
-    None
-}
-
 fn tool_version(path: &Path, args: &[&str]) -> Option<String> {
     let output = Command::new(path).args(args).output().ok()?;
     if !output.status.success() {
@@ -219,45 +215,32 @@ fn tool_version(path: &Path, args: &[&str]) -> Option<String> {
 }
 
 fn find_first_ext(root: &Path, ext: &str) -> Option<PathBuf> {
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(path) = stack.pop() {
-        let entries = fs::read_dir(&path).ok()?;
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if path
-                .extension()
-                .and_then(|value| value.to_str())
-                .map(|value| value.eq_ignore_ascii_case(ext))
-                .unwrap_or(false)
-            {
-                return Some(path);
-            }
-        }
-    }
-    None
+    WalkDir::new(root)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .find(|entry| {
+            entry.file_type().is_file()
+                && entry
+                    .path()
+                    .extension()
+                    .and_then(|v| v.to_str())
+                    .is_some_and(|v| v.eq_ignore_ascii_case(ext))
+        })
+        .map(|entry| entry.into_path())
 }
 
 fn find_exts(root: &Path, ext: &str) -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(path) = stack.pop() {
-        if let Ok(entries) = fs::read_dir(&path) {
-            for entry in entries.flatten() {
-                let path = entry.path();
-                if path.is_dir() {
-                    stack.push(path);
-                } else if path
+    WalkDir::new(root)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|entry| {
+            entry.file_type().is_file()
+                && entry
+                    .path()
                     .extension()
-                    .and_then(|value| value.to_str())
-                    .map(|value| value.eq_ignore_ascii_case(ext))
-                    .unwrap_or(false)
-                {
-                    out.push(path);
-                }
-            }
-        }
-    }
-    out
+                    .and_then(|v| v.to_str())
+                    .is_some_and(|v| v.eq_ignore_ascii_case(ext))
+        })
+        .map(|entry| entry.into_path())
+        .collect()
 }

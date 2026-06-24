@@ -1,5 +1,5 @@
 use std::fs::File;
-use std::io::Write;
+use std::io::{BufWriter, Read};
 use std::path::Path;
 use std::time::Duration;
 
@@ -37,8 +37,8 @@ impl KnowledgeHttpClient {
         Ok(Self { client })
     }
 
-    fn download(&self, url: &str, destination: &Path) -> Result<Vec<u8>, KiraError> {
-        let response = self
+    fn stream_to_file(&self, url: &str, destination: &Path) -> Result<(), KiraError> {
+        let mut response = self
             .client
             .get(url)
             .send()
@@ -50,53 +50,56 @@ impl KnowledgeHttpClient {
                 .unwrap_or_else(|_| "knowledge base request failed".to_string());
             return Err(KiraError::KnowledgeStatus { status, message });
         }
-        let bytes = response
-            .bytes()
-            .map_err(|err| KiraError::KnowledgeHttp(err.to_string()))?;
         if let Some(parent) = destination.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|err| KiraError::Filesystem(err.to_string()))?;
         }
-        let mut file =
+        let file =
             File::create(destination).map_err(|err| KiraError::Filesystem(err.to_string()))?;
-        file.write_all(&bytes)
+        let mut writer = BufWriter::new(file);
+        std::io::copy(&mut response, &mut writer)
             .map_err(|err| KiraError::Filesystem(err.to_string()))?;
-        Ok(bytes.to_vec())
+        Ok(())
     }
 }
 
 impl KnowledgeClient for KnowledgeHttpClient {
     fn download_go(&self, destination: &Path) -> Result<Vec<u8>, KiraError> {
-        self.download(
+        const HEADER_SAMPLE_BYTES: usize = 8 * 1024;
+        self.stream_to_file(
             "http://purl.obolibrary.org/obo/go/go-basic.obo",
+            destination,
+        )?;
+        let mut file =
+            File::open(destination).map_err(|err| KiraError::Filesystem(err.to_string()))?;
+        let mut buf = vec![0u8; HEADER_SAMPLE_BYTES];
+        let n = file
+            .read(&mut buf)
+            .map_err(|err| KiraError::Filesystem(err.to_string()))?;
+        buf.truncate(n);
+        Ok(buf)
+    }
+
+    fn download_kegg_pathways(&self, destination: &Path) -> Result<(), KiraError> {
+        self.stream_to_file("https://rest.kegg.jp/list/pathway", destination)
+    }
+
+    fn download_kegg_pathway_links(&self, destination: &Path) -> Result<(), KiraError> {
+        self.stream_to_file("https://rest.kegg.jp/link/pathway/ko", destination)
+    }
+
+    fn download_reactome_pathways(&self, destination: &Path) -> Result<(), KiraError> {
+        self.stream_to_file(
+            "https://reactome.org/download/current/ReactomePathways.txt",
             destination,
         )
     }
 
-    fn download_kegg_pathways(&self, destination: &Path) -> Result<(), KiraError> {
-        let _ = self.download("https://rest.kegg.jp/list/pathway", destination)?;
-        Ok(())
-    }
-
-    fn download_kegg_pathway_links(&self, destination: &Path) -> Result<(), KiraError> {
-        let _ = self.download("https://rest.kegg.jp/link/pathway/ko", destination)?;
-        Ok(())
-    }
-
-    fn download_reactome_pathways(&self, destination: &Path) -> Result<(), KiraError> {
-        let _ = self.download(
-            "https://reactome.org/download/current/ReactomePathways.txt",
-            destination,
-        )?;
-        Ok(())
-    }
-
     fn download_reactome_mappings(&self, destination: &Path) -> Result<(), KiraError> {
-        let _ = self.download(
+        self.stream_to_file(
             "https://reactome.org/download/current/UniProt2Reactome.txt",
             destination,
-        )?;
-        Ok(())
+        )
     }
 }
 

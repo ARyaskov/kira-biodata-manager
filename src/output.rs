@@ -34,8 +34,7 @@ impl JsonOutput {
     }
 
     fn print_json<T: Serialize>(value: &T) -> io::Result<()> {
-        let json = serde_json::to_string_pretty(value)
-            .map_err(|err| io::Error::new(io::ErrorKind::Other, err))?;
+        let json = serde_json::to_string_pretty(value).map_err(io::Error::other)?;
         let mut stdout = io::stdout();
         stdout.write_all(json.as_bytes())?;
         stdout.write_all(b"\n")?;

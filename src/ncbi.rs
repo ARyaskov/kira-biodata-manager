@@ -1,6 +1,5 @@
 use std::fs::File;
 use std::path::Path;
-use std::thread;
 use std::time::Duration;
 
 use reqwest::blocking::Client;
@@ -8,6 +7,7 @@ use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
 
 use crate::domain::{GenomeAccession, ProteinFormat, ProteinId};
 use crate::error::KiraError;
+use crate::utils::{append_query_multi, send_with_retries};
 
 #[derive(Debug, Clone, Copy)]
 pub struct DownloadInfo {
@@ -61,10 +61,11 @@ impl NcbiHttpClient {
         );
 
         if let Ok(api_key) = std::env::var("NCBI_API_KEY") {
-            if !api_key.trim().is_empty() {
+            let trimmed = api_key.trim();
+            if !trimmed.is_empty() {
                 headers.insert(
                     "api-key",
-                    HeaderValue::from_str(api_key.trim())
+                    HeaderValue::from_str(trimmed)
                         .map_err(|err| KiraError::Filesystem(err.to_string()))?,
                 );
             }
@@ -82,8 +83,7 @@ impl NcbiHttpClient {
         })
     }
 
-    fn write_response_to_file(
-        &self,
+    fn stream_to_file(
         mut response: reqwest::blocking::Response,
         destination: &Path,
     ) -> Result<DownloadInfo, KiraError> {
@@ -106,42 +106,6 @@ impl NcbiHttpClient {
         std::io::copy(&mut response, &mut file)
             .map_err(|err| KiraError::Filesystem(err.to_string()))?;
         Ok(DownloadInfo { is_zip })
-    }
-
-    fn send_with_retries<F>(
-        &self,
-        mut make_req: F,
-    ) -> Result<reqwest::blocking::Response, KiraError>
-    where
-        F: FnMut() -> reqwest::blocking::RequestBuilder,
-    {
-        const MAX_RETRIES: usize = 3;
-        const BASE_DELAY_MS: u64 = 200;
-        let mut attempt = 0usize;
-        loop {
-            let response = make_req().send();
-            match response {
-                Ok(resp) => {
-                    let status = resp.status().as_u16();
-                    if attempt < MAX_RETRIES && is_retryable_status(status) {
-                        let delay = BASE_DELAY_MS * (attempt as u64 + 1);
-                        thread::sleep(Duration::from_millis(delay));
-                        attempt += 1;
-                        continue;
-                    }
-                    return Ok(resp);
-                }
-                Err(err) => {
-                    if attempt < MAX_RETRIES && is_retryable_error(&err) {
-                        let delay = BASE_DELAY_MS * (attempt as u64 + 1);
-                        thread::sleep(Duration::from_millis(delay));
-                        attempt += 1;
-                        continue;
-                    }
-                    return Err(KiraError::NcbiHttp(err.to_string()));
-                }
-            }
-        }
     }
 }
 
@@ -170,8 +134,8 @@ impl NcbiClient for NcbiHttpClient {
             accession.as_str()
         );
         let url = append_query_multi(&url, "include_annotation_type", &include_params);
-        let response = self.send_with_retries(|| self.client.get(&url))?;
-        self.write_response_to_file(response, destination)
+        let response = send_with_retries(|| self.client.get(&url), KiraError::NcbiHttp)?;
+        Self::stream_to_file(response, destination)
     }
 }
 
@@ -179,7 +143,7 @@ pub fn map_genome_include(include: &[String]) -> Result<Vec<String>, KiraError> 
     if include.is_empty() {
         return Ok(Vec::new());
     }
-    let mut mapped = Vec::new();
+    let mut mapped = Vec::with_capacity(include.len());
     for item in include {
         let value = match item.as_str() {
             "genome" => "GENOME_FASTA",
@@ -198,42 +162,4 @@ pub fn map_genome_include(include: &[String]) -> Result<Vec<String>, KiraError> 
         mapped.push(value.to_string());
     }
     Ok(mapped)
-}
-
-fn is_retryable_status(status: u16) -> bool {
-    matches!(status, 429 | 500 | 502 | 503 | 504)
-}
-
-fn is_retryable_error(err: &reqwest::Error) -> bool {
-    err.is_timeout() || err.is_connect() || err.is_request()
-}
-
-fn append_query_multi(base: &str, key: &str, values: &[String]) -> String {
-    if values.is_empty() {
-        return base.to_string();
-    }
-    let mut url = String::from(base);
-    url.push('?');
-    for (idx, value) in values.iter().enumerate() {
-        if idx > 0 {
-            url.push('&');
-        }
-        url.push_str(&encode_component(key));
-        url.push('=');
-        url.push_str(&encode_component(value));
-    }
-    url
-}
-
-fn encode_component(value: &str) -> String {
-    let mut out = String::new();
-    for byte in value.as_bytes() {
-        let ch = *byte as char;
-        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' || ch == '~' {
-            out.push(ch);
-        } else {
-            out.push_str(&format!("%{:02X}", byte));
-        }
-    }
-    out
 }

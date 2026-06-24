@@ -97,4 +97,16 @@ pub enum KiraError {
 
     #[error("protein format not supported by NCBI MMDB: {0}")]
     UnsupportedProteinFormat(String),
+
+    #[error("invalid Pfam id: {0}")]
+    InvalidPfamId(String),
+
+    #[error("invalid Ensembl species: {0}")]
+    InvalidEnsemblSpecies(String),
+
+    #[error("verify failed: {0}")]
+    VerifyFailed(String),
+
+    #[error("io error: {0}")]
+    Io(String),
 }

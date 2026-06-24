@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
 
+use rayon::prelude::*;
 use regex::Regex;
 use reqwest::blocking::Client;
 use serde::{Deserialize, Serialize};
@@ -8,6 +11,7 @@ use serde_json::Value;
 
 use crate::domain::{DatasetSpecifier, Doi};
 use crate::error::KiraError;
+use crate::utils::{build_query_url, encode_component};
 
 const CROSSREF_BASE: &str = "https://api.crossref.org";
 const EUTILS_BASE: &str = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils";
@@ -17,9 +21,64 @@ const NCBI_DATASETS_BASE: &str = "https://api.ncbi.nlm.nih.gov/datasets/v2";
 const ENA_PORTAL_BASE: &str = "https://www.ebi.ac.uk/ena/portal/api";
 const GEO_TEXT_BASE: &str = "https://www.ncbi.nlm.nih.gov/geo/query/acc.cgi";
 
+static RE_GSE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bGSE\d+\b").unwrap());
+static RE_GSM: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bGSM\d+\b").unwrap());
+static RE_SRR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bSRR\d+\b").unwrap());
+static RE_ERR: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bERR\d+\b").unwrap());
+static RE_SRX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bSRX\d+\b").unwrap());
+static RE_SRR_OR_ERR: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"\b(SRR\d+|ERR\d+)\b").unwrap());
+static RE_BIOPROJECT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bPRJ[EN]A\d+\b").unwrap());
+static RE_ENA_PROJECT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bERP\d+\b").unwrap());
+static RE_GCA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bGCA_\d+\.\d+\b").unwrap());
+static RE_GCF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bGCF_\d+\.\d+\b").unwrap());
+static RE_PDB: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(?:PDB[: ]?)?([1-9][A-Z0-9]{3})\b").unwrap());
+static RE_UNIPROT: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(?:[OPQ][0-9][A-Z0-9]{3}[0-9]|[A-NR-Z][0-9](?:[A-Z][A-Z0-9]{2}[0-9]){1,2})\b")
+        .unwrap()
+});
+static RE_RUN_FROM_XML: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#"acc=\"(SRR\d+|ERR\d+)\""#).unwrap());
+
+const VALIDATION_PARALLELISM: usize = 6;
+
 #[derive(Debug, Clone)]
 pub struct DoiResolver {
     client: Client,
+    rate_limiter: Arc<RateLimiter>,
+}
+
+#[derive(Debug)]
+struct RateLimiter {
+    min_interval: Duration,
+    last: Mutex<Option<Instant>>,
+}
+
+impl RateLimiter {
+    fn new(min_interval: Duration) -> Self {
+        Self {
+            min_interval,
+            last: Mutex::new(None),
+        }
+    }
+
+    fn wait(&self) {
+        let sleep_for = {
+            let mut guard = match self.last.lock() {
+                Ok(g) => g,
+                Err(p) => p.into_inner(),
+            };
+            let now = Instant::now();
+            let target = guard.map(|t| t + self.min_interval).unwrap_or(now);
+            let sleep_for = target.checked_duration_since(now);
+            *guard = Some(target.max(now));
+            sleep_for
+        };
+        if let Some(d) = sleep_for {
+            thread::sleep(d);
+        }
+    }
 }
 
 impl DoiResolver {
@@ -29,7 +88,18 @@ impl DoiResolver {
             .user_agent(format!("kira-bm/{}", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|err| KiraError::CrossrefHttp(err.to_string()))?;
-        Ok(Self { client })
+        let interval = if std::env::var("NCBI_API_KEY")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+        {
+            Duration::from_millis(110)
+        } else {
+            Duration::from_millis(350)
+        };
+        Ok(Self {
+            client,
+            rate_limiter: Arc::new(RateLimiter::new(interval)),
+        })
     }
 
     pub fn resolve(&self, doi: &Doi) -> Result<DoiResolution, KiraError> {
@@ -73,9 +143,10 @@ impl DoiResolver {
         let mut hydrated = HydratedSummary::default();
         let mut resolved_targets = BTreeSet::new();
         let mut unresolved = Vec::new();
+
         progress("doi.validate.pdb");
-        for id in &extracted.pdb {
-            let exists = self.validate_pdb(id)?;
+        let pdb_results = self.par_validate(&extracted.pdb, |id| self.validate_pdb(id))?;
+        for (id, exists) in extracted.pdb.iter().zip(pdb_results) {
             validation.pdb.push(IdStatus::new("pdb", id, exists, None));
             if exists {
                 resolved_targets.insert(ResolvedTarget::new("protein", id));
@@ -85,8 +156,9 @@ impl DoiResolver {
         }
 
         progress("doi.validate.uniprot");
-        for id in &extracted.uniprot {
-            let exists = self.validate_uniprot(id)?;
+        let uniprot_results =
+            self.par_validate(&extracted.uniprot, |id| self.validate_uniprot(id))?;
+        for (id, exists) in extracted.uniprot.iter().zip(uniprot_results) {
             validation
                 .uniprot
                 .push(IdStatus::new("uniprot", id, exists, None));
@@ -98,8 +170,9 @@ impl DoiResolver {
         }
 
         progress("doi.validate.assembly");
-        for id in &extracted.assemblies {
-            let exists = self.validate_assembly(id)?;
+        let assembly_results =
+            self.par_validate(&extracted.assemblies, |id| self.validate_assembly(id))?;
+        for (id, exists) in extracted.assemblies.iter().zip(assembly_results) {
             validation
                 .assemblies
                 .push(IdStatus::new("assembly", id, exists, None));
@@ -111,8 +184,8 @@ impl DoiResolver {
         }
 
         progress("doi.validate.srr");
-        for id in &extracted.sra_runs {
-            let exists = self.validate_sra_run(id)?;
+        let srr_results = self.par_validate(&extracted.sra_runs, |id| self.validate_sra_run(id))?;
+        for (id, exists) in extracted.sra_runs.iter().zip(srr_results) {
             validation
                 .sra_runs
                 .push(IdStatus::new("srr", id, exists, None));
@@ -124,8 +197,8 @@ impl DoiResolver {
         }
 
         progress("doi.validate.err");
-        for id in &extracted.ena_runs {
-            let exists = self.validate_sra_run(id)?;
+        let err_results = self.par_validate(&extracted.ena_runs, |id| self.validate_sra_run(id))?;
+        for (id, exists) in extracted.ena_runs.iter().zip(err_results) {
             validation
                 .ena_runs
                 .push(IdStatus::new("err", id, exists, None));
@@ -154,8 +227,9 @@ impl DoiResolver {
                             .geo_samples
                             .push(IdStatus::new("gsm", gsm, true, None));
                     }
-                    for run in &geo.srr {
-                        let exists = self.validate_sra_run(run)?;
+                    let run_results =
+                        self.par_validate(&geo.srr, |id| self.validate_sra_run(id))?;
+                    for (run, exists) in geo.srr.iter().zip(run_results) {
                         validation.sra_runs.push(IdStatus::new(
                             "srr",
                             run,
@@ -192,18 +266,18 @@ impl DoiResolver {
             }
             match self.hydrate_geo_sample(gsm) {
                 Ok(runs) => {
-                    for run in runs {
-                        let exists = self.validate_sra_run(&run)?;
+                    let run_results = self.par_validate(&runs, |id| self.validate_sra_run(id))?;
+                    for (run, exists) in runs.iter().zip(run_results) {
                         validation.sra_runs.push(IdStatus::new(
                             "srr",
-                            &run,
+                            run,
                             exists,
                             Some("from gsm".to_string()),
                         ));
                         if exists {
-                            resolved_targets.insert(ResolvedTarget::new("srr", &run));
+                            resolved_targets.insert(ResolvedTarget::new("srr", run));
                         } else {
-                            unresolved.push(UnresolvedId::new("srr", &run, "not found"));
+                            unresolved.push(UnresolvedId::new("srr", run, "not found"));
                         }
                     }
                 }
@@ -232,8 +306,9 @@ impl DoiResolver {
                 .push(IdStatus::new("bioproject", project, true, None));
             match self.hydrate_bioproject(project, &ids) {
                 Ok(item) => {
-                    for run in &item.srr {
-                        let exists = self.validate_sra_run(run)?;
+                    let run_results =
+                        self.par_validate(&item.srr, |id| self.validate_sra_run(id))?;
+                    for (run, exists) in item.srr.iter().zip(run_results) {
                         validation.sra_runs.push(IdStatus::new(
                             "srr",
                             run,
@@ -246,8 +321,9 @@ impl DoiResolver {
                             unresolved.push(UnresolvedId::new("srr", run, "not found"));
                         }
                     }
-                    for acc in &item.assemblies {
-                        let exists = self.validate_assembly(acc)?;
+                    let asm_results =
+                        self.par_validate(&item.assemblies, |id| self.validate_assembly(id))?;
+                    for (acc, exists) in item.assemblies.iter().zip(asm_results) {
                         validation.assemblies.push(IdStatus::new(
                             "assembly",
                             acc,
@@ -289,8 +365,9 @@ impl DoiResolver {
                     validation
                         .ena_projects
                         .push(IdStatus::new("ena_project", project, true, None));
-                    for run in &item.runs {
-                        let exists = self.validate_sra_run(run)?;
+                    let run_results =
+                        self.par_validate(&item.runs, |id| self.validate_sra_run(id))?;
+                    for (run, exists) in item.runs.iter().zip(run_results) {
                         validation.ena_runs.push(IdStatus::new(
                             "err",
                             run,
@@ -326,12 +403,24 @@ impl DoiResolver {
             unresolved,
         })
     }
+
+    fn par_validate<F>(&self, ids: &[String], validator: F) -> Result<Vec<bool>, KiraError>
+    where
+        F: Fn(&str) -> Result<bool, KiraError> + Sync,
+    {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(VALIDATION_PARALLELISM)
+            .build()
+            .map_err(|err| KiraError::CrossrefHttp(err.to_string()))?;
+        pool.install(|| ids.par_iter().map(|id| validator(id)).collect())
+    }
+
     fn fetch_crossref(&self, doi: &Doi) -> Result<CrossrefMessage, KiraError> {
-        let url = format!(
-            "{}/works/{}",
-            CROSSREF_BASE,
-            encode_url_component(doi.as_str())
-        );
+        let url = format!("{}/works/{}", CROSSREF_BASE, encode_component(doi.as_str()));
+        self.rate_limiter.wait();
         let response = self
             .client
             .get(&url)
@@ -395,7 +484,7 @@ impl DoiResolver {
 
     fn hydrate_geo_series(&self, gse: &str) -> Result<HydratedGeo, KiraError> {
         let text = self.fetch_geo_text(gse)?;
-        let gsm = extract_matches(&text, &Regex::new(r"GSM\d+").unwrap());
+        let gsm: Vec<String> = collect_unique(RE_GSM.find_iter(&text).map(|m| m.as_str()));
         let mut runs = BTreeSet::new();
         for sample in &gsm {
             for run in self.hydrate_geo_sample(sample)? {
@@ -403,11 +492,11 @@ impl DoiResolver {
             }
         }
 
-        if runs.is_empty() {
-            if let Ok(runs_from_links) = self.sra_runs_from_gds(gse) {
-                for run in runs_from_links {
-                    runs.insert(run);
-                }
+        if runs.is_empty()
+            && let Ok(runs_from_links) = self.sra_runs_from_gds(gse)
+        {
+            for run in runs_from_links {
+                runs.insert(run);
             }
         }
 
@@ -420,8 +509,12 @@ impl DoiResolver {
 
     fn hydrate_geo_sample(&self, gsm: &str) -> Result<Vec<String>, KiraError> {
         let text = self.fetch_geo_text(gsm)?;
-        let mut runs = extract_matches(&text, &Regex::new(r"(SRR\d+|ERR\d+)").unwrap());
-        let srx = extract_matches(&text, &Regex::new(r"SRX\d+").unwrap());
+        let mut runs: Vec<String> = collect_unique(
+            RE_SRR_OR_ERR
+                .captures_iter(&text)
+                .filter_map(|c| c.get(1).map(|m| m.as_str())),
+        );
+        let srx: Vec<String> = collect_unique(RE_SRX.find_iter(&text).map(|m| m.as_str()));
         for accession in srx {
             for run in self.sra_runs_from_srx(&accession)? {
                 runs.push(run);
@@ -463,9 +556,10 @@ impl DoiResolver {
     }
 
     fn hydrate_ena_project(&self, acc: &str) -> Result<HydratedEnaProject, KiraError> {
+        self.rate_limiter.wait();
         let response = self
             .client
-            .get(&build_query_url(
+            .get(build_query_url(
                 &format!("{ENA_PORTAL_BASE}/filereport"),
                 &[
                     ("accession", acc),
@@ -502,9 +596,10 @@ impl DoiResolver {
     }
 
     fn fetch_geo_text(&self, acc: &str) -> Result<String, KiraError> {
+        self.rate_limiter.wait();
         let response = self
             .client
-            .get(&build_query_url(
+            .get(build_query_url(
                 GEO_TEXT_BASE,
                 &[
                     ("acc", acc),
@@ -527,9 +622,10 @@ impl DoiResolver {
     }
 
     fn esearch_ids(&self, db: &str, term: &str) -> Result<Vec<String>, KiraError> {
+        self.rate_limiter.wait();
         let response = self
             .client
-            .get(&build_query_url(
+            .get(build_query_url(
                 &format!("{EUTILS_BASE}/esearch.fcgi"),
                 &[("db", db), ("term", term), ("retmode", "json")],
             ))
@@ -541,15 +637,15 @@ impl DoiResolver {
         let payload: Value = response
             .json()
             .map_err(|err| KiraError::CrossrefHttp(err.to_string()))?;
-        let ids = payload["esearchresult"]["idlist"]
-            .as_array()
+        Ok(payload
+            .pointer("/esearchresult/idlist")
+            .and_then(|v| v.as_array())
             .map(|list| {
                 list.iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                    .filter_map(|v| v.as_str().map(str::to_string))
                     .collect()
             })
-            .unwrap_or_default();
-        Ok(ids)
+            .unwrap_or_default())
     }
 
     fn elink_ids(&self, dbfrom: &str, db: &str, ids: &[String]) -> Result<Vec<String>, KiraError> {
@@ -557,9 +653,10 @@ impl DoiResolver {
             return Ok(Vec::new());
         }
         let id_list = ids.join(",");
+        self.rate_limiter.wait();
         let response = self
             .client
-            .get(&build_query_url(
+            .get(build_query_url(
                 &format!("{EUTILS_BASE}/elink.fcgi"),
                 &[
                     ("dbfrom", dbfrom),
@@ -604,9 +701,10 @@ impl DoiResolver {
             return Ok(Vec::new());
         }
         let id_list = ids.join(",");
+        self.rate_limiter.wait();
         let response = self
             .client
-            .get(&build_query_url(
+            .get(build_query_url(
                 &format!("{EUTILS_BASE}/esummary.fcgi"),
                 &[("db", "sra"), ("id", id_list.as_str()), ("retmode", "json")],
             ))
@@ -619,15 +717,14 @@ impl DoiResolver {
             .json()
             .map_err(|err| KiraError::CrossrefHttp(err.to_string()))?;
         let mut runs = Vec::new();
-        let run_re = Regex::new(r#"acc=\"(SRR\d+|ERR\d+)\""#).unwrap();
         if let Some(uids) = payload["result"]["uids"].as_array() {
             for uid in uids {
-                if let Some(uid) = uid.as_str() {
-                    if let Some(runs_xml) = payload["result"][uid]["runs"].as_str() {
-                        for cap in run_re.captures_iter(runs_xml) {
-                            if let Some(m) = cap.get(1) {
-                                runs.push(m.as_str().to_string());
-                            }
+                if let Some(uid) = uid.as_str()
+                    && let Some(runs_xml) = payload["result"][uid]["runs"].as_str()
+                {
+                    for cap in RE_RUN_FROM_XML.captures_iter(runs_xml) {
+                        if let Some(m) = cap.get(1) {
+                            runs.push(m.as_str().to_string());
                         }
                     }
                 }
@@ -643,9 +740,10 @@ impl DoiResolver {
             return Ok(Vec::new());
         }
         let id_list = ids.join(",");
+        self.rate_limiter.wait();
         let response = self
             .client
-            .get(&build_query_url(
+            .get(build_query_url(
                 &format!("{EUTILS_BASE}/esummary.fcgi"),
                 &[
                     ("db", "assembly"),
@@ -664,10 +762,10 @@ impl DoiResolver {
         let mut accs = Vec::new();
         if let Some(uids) = payload["result"]["uids"].as_array() {
             for uid in uids {
-                if let Some(uid) = uid.as_str() {
-                    if let Some(acc) = payload["result"][uid]["assemblyaccession"].as_str() {
-                        accs.push(acc.to_string());
-                    }
+                if let Some(uid) = uid.as_str()
+                    && let Some(acc) = payload["result"][uid]["assemblyaccession"].as_str()
+                {
+                    accs.push(acc.to_string());
                 }
             }
         }
@@ -676,6 +774,7 @@ impl DoiResolver {
         Ok(accs)
     }
 }
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DoiResolution {
     pub doi: String,
@@ -691,6 +790,9 @@ impl DoiResolution {
     pub fn resolved_specifiers(&self) -> Result<Vec<DatasetSpecifier>, KiraError> {
         let mut output = Vec::new();
         for target in &self.resolved_targets {
+            if target.dataset_type == "doi" {
+                continue;
+            }
             let spec = format!("{}:{}", target.dataset_type, target.id);
             output.push(spec.parse()?);
         }
@@ -923,12 +1025,11 @@ fn collect_source(message: &CrossrefMessage) -> (DoiSourceMetadata, Vec<String>)
             }
         }
     }
-    if let Some(resource) = &message.resource {
-        if let Some(primary) = &resource.primary {
-            if let Some(url) = &primary.url {
-                links.push(url.clone());
-            }
-        }
+    if let Some(resource) = &message.resource
+        && let Some(primary) = &resource.primary
+        && let Some(url) = &primary.url
+    {
+        links.push(url.clone());
     }
 
     let mut data_availability = Vec::new();
@@ -937,14 +1038,13 @@ fn collect_source(message: &CrossrefMessage) -> (DoiSourceMetadata, Vec<String>)
             let label = assertion
                 .label
                 .as_ref()
-                .or_else(|| assertion.name.as_ref())
+                .or(assertion.name.as_ref())
                 .map(|value| value.to_lowercase());
-            if let Some(label) = label {
-                if label.contains("data availability") || label.contains("data") {
-                    if let Some(value) = &assertion.value {
-                        data_availability.push(value.clone());
-                    }
-                }
+            if let Some(label) = label
+                && (label.contains("data availability") || label.contains("data"))
+                && let Some(value) = &assertion.value
+            {
+                data_availability.push(value.clone());
             }
         }
     }
@@ -973,17 +1073,6 @@ fn collect_source(message: &CrossrefMessage) -> (DoiSourceMetadata, Vec<String>)
 }
 
 pub fn extract_ids(texts: &[String]) -> ExtractedIds {
-    let re_gse = Regex::new(r"\bGSE\d+\b").unwrap();
-    let re_gsm = Regex::new(r"\bGSM\d+\b").unwrap();
-    let re_srr = Regex::new(r"\bSRR\d+\b").unwrap();
-    let re_err = Regex::new(r"\bERR\d+\b").unwrap();
-    let re_bioproject = Regex::new(r"\bPRJ[EN]A\d+\b").unwrap();
-    let re_ena_project = Regex::new(r"\bERP\d+\b").unwrap();
-    let re_gca = Regex::new(r"\bGCA_\d+\.\d+\b").unwrap();
-    let re_gcf = Regex::new(r"\bGCF_\d+\.\d+\b").unwrap();
-    let re_pdb = Regex::new(r"\b[0-9][A-Z0-9]{3}\b").unwrap();
-    let re_uniprot = Regex::new(r"\b[OPQ][0-9][A-Z0-9]{3}[0-9]\b").unwrap();
-
     let mut geo_series = BTreeSet::new();
     let mut geo_samples = BTreeSet::new();
     let mut sra_runs = BTreeSet::new();
@@ -995,35 +1084,39 @@ pub fn extract_ids(texts: &[String]) -> ExtractedIds {
     let mut uniprot = BTreeSet::new();
 
     for text in texts {
-        let upper = text.to_uppercase();
-        for value in re_gse.find_iter(&upper) {
+        for value in RE_GSE.find_iter(text) {
             geo_series.insert(value.as_str().to_string());
         }
-        for value in re_gsm.find_iter(&upper) {
+        for value in RE_GSM.find_iter(text) {
             geo_samples.insert(value.as_str().to_string());
         }
-        for value in re_srr.find_iter(&upper) {
+        for value in RE_SRR.find_iter(text) {
             sra_runs.insert(value.as_str().to_string());
         }
-        for value in re_err.find_iter(&upper) {
+        for value in RE_ERR.find_iter(text) {
             ena_runs.insert(value.as_str().to_string());
         }
-        for value in re_bioproject.find_iter(&upper) {
+        for value in RE_BIOPROJECT.find_iter(text) {
             bioprojects.insert(value.as_str().to_string());
         }
-        for value in re_ena_project.find_iter(&upper) {
+        for value in RE_ENA_PROJECT.find_iter(text) {
             ena_projects.insert(value.as_str().to_string());
         }
-        for value in re_gca.find_iter(&upper) {
+        for value in RE_GCA.find_iter(text) {
             assemblies.insert(value.as_str().to_string());
         }
-        for value in re_gcf.find_iter(&upper) {
+        for value in RE_GCF.find_iter(text) {
             assemblies.insert(value.as_str().to_string());
         }
-        for value in re_pdb.find_iter(&upper) {
-            pdb.insert(value.as_str().to_string());
+        for caps in RE_PDB.captures_iter(text) {
+            if let Some(m) = caps.get(1) {
+                let candidate = m.as_str().to_ascii_uppercase();
+                if looks_like_pdb(&candidate, m.as_str(), text, caps.get(0).unwrap().start()) {
+                    pdb.insert(candidate);
+                }
+            }
         }
-        for value in re_uniprot.find_iter(&upper) {
+        for value in RE_UNIPROT.find_iter(text) {
             uniprot.insert(value.as_str().to_string());
         }
     }
@@ -1041,42 +1134,38 @@ pub fn extract_ids(texts: &[String]) -> ExtractedIds {
     }
 }
 
-fn extract_matches(text: &str, regex: &Regex) -> Vec<String> {
-    let mut output = Vec::new();
-    for value in regex.find_iter(text) {
-        output.push(value.as_str().to_string());
+fn looks_like_pdb(candidate: &str, raw_match: &str, context: &str, match_start: usize) -> bool {
+    if candidate.len() != 4 {
+        return false;
     }
-    output.sort();
-    output.dedup();
-    output
+    if !candidate.chars().any(|c| c.is_ascii_alphabetic()) {
+        return false;
+    }
+    let prefix_explicit = context[..match_start].to_ascii_lowercase().contains("pdb");
+    let raw_lower = raw_match.to_ascii_lowercase();
+    if raw_lower.starts_with("pdb") {
+        return true;
+    }
+    if prefix_explicit {
+        return true;
+    }
+    !looks_like_year(candidate)
 }
 
-fn encode_url_component(value: &str) -> String {
-    let mut out = String::new();
-    for byte in value.as_bytes() {
-        let ch = *byte as char;
-        if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' || ch == '~' {
-            out.push(ch);
-        } else {
-            out.push_str(&format!("%{:02X}", byte));
-        }
+fn looks_like_year(candidate: &str) -> bool {
+    if candidate.len() != 4 || !candidate.chars().all(|c| c.is_ascii_digit()) {
+        return false;
     }
-    out
+    let year: u32 = candidate.parse().unwrap_or(0);
+    (1500..=2100).contains(&year)
 }
 
-fn build_query_url(base: &str, params: &[(&str, &str)]) -> String {
-    if params.is_empty() {
-        return base.to_string();
-    }
-    let mut out = String::from(base);
-    out.push('?');
-    for (idx, (key, value)) in params.iter().enumerate() {
-        if idx > 0 {
-            out.push('&');
-        }
-        out.push_str(&encode_url_component(key));
-        out.push('=');
-        out.push_str(&encode_url_component(value));
-    }
+fn collect_unique<'a, I>(iter: I) -> Vec<String>
+where
+    I: Iterator<Item = &'a str>,
+{
+    let mut out: Vec<String> = iter.map(str::to_string).collect();
+    out.sort();
+    out.dedup();
     out
 }

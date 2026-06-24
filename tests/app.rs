@@ -5,9 +5,12 @@ use camino::Utf8PathBuf;
 
 use kira_biodata_manager::app::{App, FetchOptions, FetchOverrides};
 use kira_biodata_manager::domain::{
-    DatasetSpecifier, GenomeAccession, ProteinFormat, ProteinId, SrrId, UniprotId,
+    DatasetSpecifier, GenomeAccession, GeoSeriesAccession, ProteinFormat, ProteinId, SrrId,
+    UniprotId,
 };
 use kira_biodata_manager::error::KiraError;
+use kira_biodata_manager::geo::GeoClient;
+use kira_biodata_manager::knowledge::KnowledgeClient;
 use kira_biodata_manager::ncbi::{DownloadInfo, NcbiClient};
 use kira_biodata_manager::output::JsonOutput;
 use kira_biodata_manager::rcsb::{RcsbClient, RcsbMetadata};
@@ -90,14 +93,69 @@ impl UniprotClient for MockUniprot {
     }
 }
 
-#[test]
-fn fetch_prefers_cache_over_download() {
+#[derive(Default)]
+struct MockGeo;
+
+impl GeoClient for MockGeo {
+    fn fetch_soft_text(&self, _accession: &GeoSeriesAccession) -> Result<String, KiraError> {
+        Err(KiraError::GeoHttp("not implemented".to_string()))
+    }
+
+    fn download_url(&self, _url: &str, _destination: &Path) -> Result<(), KiraError> {
+        Err(KiraError::GeoHttp("not implemented".to_string()))
+    }
+}
+
+#[derive(Default)]
+struct MockKnowledge;
+
+impl KnowledgeClient for MockKnowledge {
+    fn download_go(&self, _destination: &Path) -> Result<Vec<u8>, KiraError> {
+        Err(KiraError::KnowledgeHttp("not implemented".to_string()))
+    }
+
+    fn download_kegg_pathways(&self, _destination: &Path) -> Result<(), KiraError> {
+        Err(KiraError::KnowledgeHttp("not implemented".to_string()))
+    }
+
+    fn download_kegg_pathway_links(&self, _destination: &Path) -> Result<(), KiraError> {
+        Err(KiraError::KnowledgeHttp("not implemented".to_string()))
+    }
+
+    fn download_reactome_pathways(&self, _destination: &Path) -> Result<(), KiraError> {
+        Err(KiraError::KnowledgeHttp("not implemented".to_string()))
+    }
+
+    fn download_reactome_mappings(&self, _destination: &Path) -> Result<(), KiraError> {
+        Err(KiraError::KnowledgeHttp("not implemented".to_string()))
+    }
+}
+
+fn make_app(store: Store) -> App<MockNcbi, MockRcsb, MockSrr, MockUniprot, MockGeo, MockKnowledge> {
+    App::<MockNcbi, MockRcsb, MockSrr, MockUniprot, MockGeo, MockKnowledge>::new(
+        store,
+        MockNcbi,
+        MockRcsb::default(),
+        MockSrr,
+        MockUniprot,
+        MockGeo,
+        MockKnowledge,
+    )
+}
+
+fn temp_store() -> (tempfile::TempDir, Store) {
     let temp = tempfile::tempdir().unwrap();
     let project_root = Utf8PathBuf::from_path_buf(temp.path().join("project")).unwrap();
     let cache_root = Utf8PathBuf::from_path_buf(temp.path().join("cache")).unwrap();
     let store = Store::new_with_paths(project_root, cache_root);
     store.ensure_project_root().unwrap();
     store.ensure_cache_root().unwrap();
+    (temp, store)
+}
+
+#[test]
+fn fetch_prefers_cache_over_download() {
+    let (_temp, store) = temp_store();
 
     let id: ProteinId = "1LYZ".parse().unwrap();
     let cache_path = store.cache_protein_path(&id, ProteinFormat::Cif);
@@ -106,13 +164,7 @@ fn fetch_prefers_cache_over_download() {
     }
     std::fs::write(cache_path.as_std_path(), b"data").unwrap();
 
-    let app = App::new(
-        store,
-        MockNcbi::default(),
-        MockRcsb::default(),
-        MockSrr::default(),
-        MockUniprot::default(),
-    );
+    let app = make_app(store);
     let options = FetchOptions {
         force: false,
         no_cache: false,
@@ -130,4 +182,34 @@ fn fetch_prefers_cache_over_download() {
         .unwrap();
 
     assert_eq!(result.items[0].action, "cache");
+}
+
+#[test]
+fn list_is_empty_for_fresh_store() {
+    let (_temp, store) = temp_store();
+    let app = make_app(store);
+    let result = app.list(&JsonOutput).unwrap();
+    assert!(result.datasets.is_empty());
+}
+
+#[test]
+fn clear_removes_project_store() {
+    let (_temp, store) = temp_store();
+    let id: ProteinId = "1LYZ".parse().unwrap();
+    let p = store.project_protein_path(&id, ProteinFormat::Cif);
+    std::fs::create_dir_all(p.parent().unwrap().as_std_path()).unwrap();
+    std::fs::write(p.as_std_path(), b"data").unwrap();
+
+    let app = make_app(store);
+    let result = app.clear(&JsonOutput).unwrap();
+    assert!(result.cleared);
+}
+
+#[test]
+fn info_returns_not_found_for_missing() {
+    let (_temp, store) = temp_store();
+    let app = make_app(store);
+    let id: ProteinId = "9XYZ".parse().unwrap();
+    let result = app.info(DatasetSpecifier::Protein(id), &JsonOutput);
+    assert!(matches!(result, Err(KiraError::DatasetNotFound(_))));
 }

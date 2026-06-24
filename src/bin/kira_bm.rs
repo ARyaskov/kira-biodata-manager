@@ -8,15 +8,15 @@ use kira_biodata_manager::app::{App, FetchOptions, FetchOverrides, ProgressSinkK
 use kira_biodata_manager::config::ConfigLoader;
 use kira_biodata_manager::domain::{DatasetSpecifier, FetchFormat, ProteinFormat, SrrFormat};
 use kira_biodata_manager::error::KiraError;
-use kira_biodata_manager::geo::{GeoClient, GeoHttpClient};
-use kira_biodata_manager::knowledge::{KnowledgeClient, KnowledgeHttpClient};
-use kira_biodata_manager::ncbi::{NcbiClient, NcbiHttpClient};
+use kira_biodata_manager::geo::GeoClient;
+use kira_biodata_manager::knowledge::KnowledgeClient;
+use kira_biodata_manager::ncbi::NcbiClient;
 use kira_biodata_manager::output::{JsonOutput, OutputMode};
-use kira_biodata_manager::rcsb::{RcsbClient, RcsbHttpClient};
+use kira_biodata_manager::rcsb::RcsbClient;
 use kira_biodata_manager::srr::{SrrClient, SrrToolStatus, SystemSrrClient};
 use kira_biodata_manager::store::Store;
 use kira_biodata_manager::tui::Tui;
-use kira_biodata_manager::uniprot::{UniprotClient, UniprotHttpClient};
+use kira_biodata_manager::uniprot::UniprotClient;
 
 #[derive(Parser)]
 #[command(name = "kira-bm")]
@@ -46,6 +46,117 @@ enum Commands {
     Init,
     #[command(about = "Manage external tools")]
     Tools(ToolsArgs),
+    #[command(about = "Verify lockfile checksums against project store")]
+    Verify,
+    #[command(about = "Run environment and connectivity checks")]
+    Doctor,
+    #[command(about = "Rebuild local SQLite index from project metadata")]
+    Reindex,
+    #[command(about = "Full-text search across indexed metadata")]
+    Search(SearchArgs),
+    #[command(about = "List cross-references for a dataset")]
+    Xref(XrefArgs),
+    #[command(about = "Show resolved targets for a DOI")]
+    Tree(TreeArgs),
+    #[command(about = "Sequence statistics for FASTA/FASTQ (gz supported)")]
+    Stats(StatsArgs),
+    #[command(about = "Extract region from FASTA")]
+    Region(RegionArgs),
+    #[command(about = "Convert between CIF and PDB")]
+    Convert(ConvertArgs),
+    #[command(about = "Export Snakefile / citations / Dockerfile")]
+    Export(ExportArgs),
+    #[command(about = "Remove project datasets not present in kira-bm.json")]
+    Prune,
+    #[command(about = "Garbage collect cache to a size limit (LRU)")]
+    Gc(GcArgs),
+    #[command(about = "Manage user settings (mirrors, credentials)")]
+    Settings(SettingsArgs),
+}
+
+#[derive(Args)]
+struct SearchArgs {
+    query: String,
+    #[arg(long, default_value_t = 25)]
+    limit: usize,
+}
+
+#[derive(Args)]
+struct XrefArgs {
+    specifier: String,
+}
+
+#[derive(Args)]
+struct TreeArgs {
+    doi: String,
+}
+
+#[derive(Args)]
+struct StatsArgs {
+    path: String,
+}
+
+#[derive(Args)]
+struct RegionArgs {
+    input: String,
+    region: String,
+    output: String,
+}
+
+#[derive(Args)]
+struct ConvertArgs {
+    #[arg(long, value_enum)]
+    from: ConvertFormat,
+    #[arg(long, value_enum)]
+    to: ConvertFormat,
+    input: String,
+    output: String,
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum ConvertFormat {
+    Cif,
+    Pdb,
+}
+
+#[derive(Args)]
+struct ExportArgs {
+    #[arg(long, value_enum)]
+    target: ExportTarget,
+    #[arg(long)]
+    output: String,
+}
+
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum ExportTarget {
+    Snakemake,
+    Bibtex,
+    Ris,
+    Dockerfile,
+}
+
+#[derive(Args)]
+struct GcArgs {
+    #[arg(long)]
+    max_size_gb: f64,
+}
+
+#[derive(Args)]
+struct SettingsArgs {
+    #[command(subcommand)]
+    action: SettingsAction,
+}
+
+#[derive(Subcommand)]
+enum SettingsAction {
+    #[command(about = "Show resolved user settings (mirrors, credential keys)")]
+    Show,
+    #[command(about = "Add a URL mirror prefix replacement")]
+    AddMirror { from: String, to: String },
+    #[command(about = "Remove a mirror by from-prefix")]
+    RemoveMirror { from: String },
+    #[command(about = "Set a credential (stored in user config, not env)")]
+    SetCredential { key: String, value: String },
 }
 
 #[derive(Args)]
@@ -160,16 +271,23 @@ fn run() -> miette::Result<()> {
         Some(Commands::Clear) => run_data_command(DataCommand::Clear, store, output_mode),
         Some(Commands::Init) => run_data_command(DataCommand::Init, store, output_mode),
         Some(Commands::Tools(args)) => run_tools(args),
+        Some(Commands::Verify) => run_verify(store),
+        Some(Commands::Doctor) => run_doctor(store),
+        Some(Commands::Reindex) => run_reindex(store),
+        Some(Commands::Search(args)) => run_search(store, args),
+        Some(Commands::Xref(args)) => run_xref(store, args),
+        Some(Commands::Tree(args)) => run_tree(store, args),
+        Some(Commands::Stats(args)) => run_stats(args),
+        Some(Commands::Region(args)) => run_region(args),
+        Some(Commands::Convert(args)) => run_convert(args),
+        Some(Commands::Export(args)) => run_export(store, args),
+        Some(Commands::Prune) => run_prune(store),
+        Some(Commands::Gc(args)) => run_gc(store, args),
+        Some(Commands::Settings(args)) => run_settings(args),
         None => {
             if matches!(output_mode, OutputMode::Interactive) {
                 if let Ok(resolved) = ConfigLoader::resolve(None) {
-                    let ncbi = NcbiHttpClient::new().into_diagnostic()?;
-                    let rcsb = RcsbHttpClient::new().into_diagnostic()?;
-                    let srr = SystemSrrClient::new();
-                    let uniprot = UniprotHttpClient::new().into_diagnostic()?;
-                    let geo = GeoHttpClient::new().into_diagnostic()?;
-                    let knowledge = KnowledgeHttpClient::new().into_diagnostic()?;
-                    let app = App::new(store.clone(), ncbi, rcsb, srr, uniprot, geo, knowledge);
+                    let app = App::with_default_http_providers(store.clone()).into_diagnostic()?;
                     let mut tui = Tui::new(ProgressSinkKind::Fetch);
                     if let SrrToolStatus::Missing { .. } = SystemSrrClient::new().tool_status() {
                         tui.note_warning(
@@ -288,13 +406,7 @@ fn run_data_command(
 ) -> miette::Result<()> {
     match command {
         DataCommand::Fetch(args) | DataCommand::Add(args) => {
-            let ncbi = NcbiHttpClient::new().into_diagnostic()?;
-            let rcsb = RcsbHttpClient::new().into_diagnostic()?;
-            let srr = SystemSrrClient::new();
-            let uniprot = UniprotHttpClient::new().into_diagnostic()?;
-            let geo = GeoHttpClient::new().into_diagnostic()?;
-            let knowledge = KnowledgeHttpClient::new().into_diagnostic()?;
-            let app = App::new(store, ncbi, rcsb, srr, uniprot, geo, knowledge);
+            let app = App::with_default_http_providers(store).into_diagnostic()?;
             run_fetch(args, app, output_mode)
         }
         DataCommand::List => {
@@ -414,7 +526,7 @@ fn parse_tui_command(input: &str) -> miette::Result<DataCommand> {
 
     match command {
         "fetch" | "add" => Ok(DataCommand::Fetch(FetchArgs {
-            specifier: rest.get(0).map(|s| s.to_string()),
+            specifier: rest.first().map(|s| s.to_string()),
             config: None,
             format: None,
             paired: false,
@@ -425,7 +537,7 @@ fn parse_tui_command(input: &str) -> miette::Result<DataCommand> {
         "list" => Ok(DataCommand::List),
         "info" => {
             let spec = rest
-                .get(0)
+                .first()
                 .ok_or_else(|| miette::Report::msg("info requires a specifier"))?;
             Ok(DataCommand::Info(InfoArgs {
                 specifier: spec.to_string(),
@@ -434,17 +546,7 @@ fn parse_tui_command(input: &str) -> miette::Result<DataCommand> {
         "clear" => Ok(DataCommand::Clear),
         "init" => Ok(DataCommand::Init),
         _ => {
-            if command.contains(':') {
-                Ok(DataCommand::Fetch(FetchArgs {
-                    specifier: Some(command.to_string()),
-                    config: None,
-                    format: None,
-                    paired: false,
-                    force: false,
-                    no_cache: false,
-                    dry_run: false,
-                }))
-            } else if matches!(command, "go" | "kegg" | "reactome") {
+            if command.contains(':') || matches!(command, "go" | "kegg" | "reactome") {
                 Ok(DataCommand::Fetch(FetchArgs {
                     specifier: Some(command.to_string()),
                     config: None,
@@ -807,14 +909,15 @@ fn build_overrides(
                 "format override is not supported for kegg datasets".to_string(),
             ));
         }
-        Some(DatasetSpecifier::Reactome) => {
+        Some(
+            DatasetSpecifier::Reactome
+            | DatasetSpecifier::Genome(_)
+            | DatasetSpecifier::Alphafold(_)
+            | DatasetSpecifier::Ensembl(_)
+            | DatasetSpecifier::Pfam(_),
+        ) => {
             return Err(KiraError::InvalidFormat(
-                "format override is not supported for reactome datasets".to_string(),
-            ));
-        }
-        Some(DatasetSpecifier::Genome(_)) => {
-            return Err(KiraError::InvalidFormat(
-                "format override is not supported for genome datasets".to_string(),
+                "format override is not supported for this dataset type".to_string(),
             ));
         }
         None => match format {
@@ -940,4 +1043,181 @@ fn run_init<
             Ok(())
         }
     }
+}
+
+fn run_verify(store: Store) -> miette::Result<()> {
+    let report = kira_biodata_manager::verify::verify_project(&store).into_diagnostic()?;
+    let json = serde_json::to_string_pretty(&report).into_diagnostic()?;
+    println!("{json}");
+    if report.mismatched > 0 || report.missing > 0 {
+        return Err(miette::Report::msg(format!(
+            "verify failed: {} mismatched, {} missing",
+            report.mismatched, report.missing
+        )));
+    }
+    Ok(())
+}
+
+fn run_doctor(store: Store) -> miette::Result<()> {
+    let report = kira_biodata_manager::doctor::run_doctor(&store).into_diagnostic()?;
+    let json = serde_json::to_string_pretty(&report).into_diagnostic()?;
+    println!("{json}");
+    if !report.ok {
+        return Err(miette::Report::msg("doctor: one or more checks failed"));
+    }
+    Ok(())
+}
+
+fn run_reindex(store: Store) -> miette::Result<()> {
+    let mut index = kira_biodata_manager::index::Index::open(&store).into_diagnostic()?;
+    let report = index.rebuild(&store).into_diagnostic()?;
+    let json = serde_json::to_string_pretty(&report).into_diagnostic()?;
+    println!("{json}");
+    Ok(())
+}
+
+fn run_search(store: Store, args: SearchArgs) -> miette::Result<()> {
+    let index = kira_biodata_manager::index::Index::open(&store).into_diagnostic()?;
+    let hits = index.search(&args.query, args.limit).into_diagnostic()?;
+    let json = serde_json::to_string_pretty(&hits).into_diagnostic()?;
+    println!("{json}");
+    Ok(())
+}
+
+fn run_xref(store: Store, args: XrefArgs) -> miette::Result<()> {
+    let spec = args
+        .specifier
+        .parse::<DatasetSpecifier>()
+        .into_diagnostic()?;
+    let dataset_type = spec.dataset_type();
+    let id = match &spec {
+        DatasetSpecifier::Protein(id) => id.as_str().to_string(),
+        DatasetSpecifier::Genome(acc) => acc.as_str().to_string(),
+        DatasetSpecifier::Srr(id) => id.as_str().to_string(),
+        DatasetSpecifier::Uniprot(id) => id.as_str().to_string(),
+        DatasetSpecifier::Doi(id) => id.as_str().to_string(),
+        DatasetSpecifier::Expression(id) | DatasetSpecifier::Expression10x(id) => {
+            id.as_str().to_string()
+        }
+        DatasetSpecifier::Alphafold(id) => id.as_str().to_string(),
+        DatasetSpecifier::Ensembl(spec) => spec.as_canonical(),
+        DatasetSpecifier::Pfam(id) => id.as_str().to_string(),
+        DatasetSpecifier::Go => "go".to_string(),
+        DatasetSpecifier::Kegg => "kegg".to_string(),
+        DatasetSpecifier::Reactome => "reactome".to_string(),
+    };
+    let index = kira_biodata_manager::index::Index::open(&store).into_diagnostic()?;
+    let refs = index.xrefs(dataset_type, &id).into_diagnostic()?;
+    let json = serde_json::to_string_pretty(&refs).into_diagnostic()?;
+    println!("{json}");
+    Ok(())
+}
+
+fn run_tree(store: Store, args: TreeArgs) -> miette::Result<()> {
+    let index = kira_biodata_manager::index::Index::open(&store).into_diagnostic()?;
+    let node = index.doi_tree(&args.doi).into_diagnostic()?;
+    let json = serde_json::to_string_pretty(&node).into_diagnostic()?;
+    println!("{json}");
+    Ok(())
+}
+
+fn run_stats(args: StatsArgs) -> miette::Result<()> {
+    let stats =
+        kira_biodata_manager::bio::stats(std::path::Path::new(&args.path)).into_diagnostic()?;
+    let json = serde_json::to_string_pretty(&stats).into_diagnostic()?;
+    println!("{json}");
+    Ok(())
+}
+
+fn run_region(args: RegionArgs) -> miette::Result<()> {
+    let bytes = kira_biodata_manager::bio::extract_region(
+        std::path::Path::new(&args.input),
+        &args.region,
+        std::path::Path::new(&args.output),
+    )
+    .into_diagnostic()?;
+    println!("{{\"bytes\": {bytes}}}");
+    Ok(())
+}
+
+fn run_convert(args: ConvertArgs) -> miette::Result<()> {
+    let count = match (args.from, args.to) {
+        (ConvertFormat::Cif, ConvertFormat::Pdb) => kira_biodata_manager::bio::cif_to_pdb(
+            std::path::Path::new(&args.input),
+            std::path::Path::new(&args.output),
+        )
+        .into_diagnostic()?,
+        (ConvertFormat::Pdb, ConvertFormat::Cif) => kira_biodata_manager::bio::pdb_to_cif(
+            std::path::Path::new(&args.input),
+            std::path::Path::new(&args.output),
+        )
+        .into_diagnostic()?,
+        (a, b) if std::mem::discriminant(&a) == std::mem::discriminant(&b) => {
+            return Err(miette::Report::msg("from and to must differ"));
+        }
+        _ => return Err(miette::Report::msg("unsupported conversion")),
+    };
+    println!("{{\"atoms\": {count}}}");
+    Ok(())
+}
+
+fn run_export(store: Store, args: ExportArgs) -> miette::Result<()> {
+    let output = std::path::PathBuf::from(&args.output);
+    let artifact = match args.target {
+        ExportTarget::Snakemake => kira_biodata_manager::exports::export_snakemake(&store, &output),
+        ExportTarget::Bibtex => {
+            kira_biodata_manager::exports::export_citations_bibtex(&store, &output)
+        }
+        ExportTarget::Ris => kira_biodata_manager::exports::export_citations_ris(&store, &output),
+        ExportTarget::Dockerfile => {
+            kira_biodata_manager::exports::export_dockerfile(&store, &output)
+        }
+    }
+    .into_diagnostic()?;
+    let json = serde_json::to_string_pretty(&artifact).into_diagnostic()?;
+    println!("{json}");
+    Ok(())
+}
+
+fn run_prune(store: Store) -> miette::Result<()> {
+    let config = ConfigLoader::resolve(None).into_diagnostic()?;
+    let report = kira_biodata_manager::ops::prune_project(&store, &config).into_diagnostic()?;
+    let json = serde_json::to_string_pretty(&report).into_diagnostic()?;
+    println!("{json}");
+    Ok(())
+}
+
+fn run_gc(store: Store, args: GcArgs) -> miette::Result<()> {
+    let bytes = (args.max_size_gb * 1024.0 * 1024.0 * 1024.0) as u64;
+    let report = kira_biodata_manager::ops::gc_cache(&store, bytes).into_diagnostic()?;
+    let json = serde_json::to_string_pretty(&report).into_diagnostic()?;
+    println!("{json}");
+    Ok(())
+}
+
+fn run_settings(args: SettingsArgs) -> miette::Result<()> {
+    use kira_biodata_manager::settings::Settings;
+    let mut settings = Settings::load().into_diagnostic()?;
+    match args.action {
+        SettingsAction::Show => {
+            let json = serde_json::to_string_pretty(&settings).into_diagnostic()?;
+            println!("{json}");
+        }
+        SettingsAction::AddMirror { from, to } => {
+            settings.mirrors.insert(from, to);
+            settings.save().into_diagnostic()?;
+            println!("{{\"ok\": true}}");
+        }
+        SettingsAction::RemoveMirror { from } => {
+            settings.mirrors.remove(&from);
+            settings.save().into_diagnostic()?;
+            println!("{{\"ok\": true}}");
+        }
+        SettingsAction::SetCredential { key, value } => {
+            settings.credentials.insert(key, value);
+            settings.save().into_diagnostic()?;
+            println!("{{\"ok\": true}}");
+        }
+    }
+    Ok(())
 }

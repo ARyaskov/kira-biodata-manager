@@ -1,11 +1,11 @@
 use std::collections::VecDeque;
-use std::io::{self, Write};
-use std::time::{Duration, Instant, SystemTime};
-use std::{
-    fmt,
-    sync::{Arc, Mutex},
-    thread,
-};
+use std::fs::OpenOptions;
+use std::io::{self, BufWriter, Write};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{fmt, fs};
 
 use crossterm::ExecutableCommand;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind};
@@ -20,6 +20,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 use serde_json::Value;
+use walkdir::WalkDir;
 
 use crate::app::{ProgressEvent, ProgressSink, ProgressSinkKind};
 use crate::error::KiraError;
@@ -27,6 +28,7 @@ use crate::store::Store;
 
 const EVENTS_MAX: usize = 6;
 const LOGS_MAX: usize = 200;
+const SUMMARY_TTL: Duration = Duration::from_secs(5);
 const HINTS: &[&str] = &[
     "Tip: use TAB to autocomplete commands and specifiers",
     "Tip: try protein:1LYZ or genome:GCF_000005845.2",
@@ -127,6 +129,7 @@ struct AppState {
     input_mode: InputMode,
     dataset: Option<DatasetInfo>,
     store_summary: StoreSummary,
+    summary_updated: Instant,
     started: Instant,
     active: bool,
     finished: bool,
@@ -138,6 +141,7 @@ struct AppState {
 pub struct Tui {
     kind: ProgressSinkKind,
     state: Arc<Mutex<AppState>>,
+    log_writer: Arc<Mutex<Option<BufWriter<fs::File>>>>,
     input: String,
     cursor: usize,
     history: Vec<String>,
@@ -147,13 +151,16 @@ pub struct Tui {
 
 struct TuiProgress {
     state: Arc<Mutex<AppState>>,
+    log_writer: Arc<Mutex<Option<BufWriter<fs::File>>>>,
 }
 
 impl ProgressSink for TuiProgress {
     fn event(&self, event: ProgressEvent) {
+        let message = event.message.trim().to_string();
+        let display = humanize_event(&message);
+        let line = format!("[{}] {display}", timestamp());
+
         if let Ok(mut state) = self.state.lock() {
-            let message = event.message.trim().to_string();
-            let display = humanize_event(&message);
             if let Some((phase, payload)) = parse_phase(&message) {
                 state.phase = phase;
                 state.status = payload.to_string();
@@ -176,17 +183,16 @@ impl ProgressSink for TuiProgress {
                 state.request_count = state.request_count.saturating_add(1);
             }
 
-            push_event(&mut state.events, display.clone());
-            let line = format!("[{}] {display}", timestamp());
+            push_event(&mut state.events, display);
             push_log(&mut state.logs, line.clone());
-            append_log_line(&line);
         }
+        append_log_line(&self.log_writer, &line);
     }
 }
 
 impl Tui {
     pub fn new(kind: ProgressSinkKind) -> Self {
-        let summary = compute_store_summary().unwrap_or_else(|| StoreSummary {
+        let summary = compute_store_summary().unwrap_or(StoreSummary {
             project_count: 0,
             project_bytes: 0,
             cache_count: 0,
@@ -194,6 +200,7 @@ impl Tui {
             cache_ok: false,
         });
         let logs = load_log_history();
+        let log_writer = Arc::new(Mutex::new(open_log_writer()));
         Self {
             kind,
             state: Arc::new(Mutex::new(AppState {
@@ -214,6 +221,7 @@ impl Tui {
                 input_mode: InputMode::Command,
                 dataset: None,
                 store_summary: summary,
+                summary_updated: Instant::now(),
                 started: Instant::now(),
                 active: false,
                 finished: false,
@@ -221,6 +229,7 @@ impl Tui {
                 hint_index: 0,
                 last_hint_update: Instant::now(),
             })),
+            log_writer,
             input: String::new(),
             cursor: 0,
             history: Vec::new(),
@@ -245,9 +254,9 @@ impl Tui {
         terminal.clear().into_diagnostic()?;
 
         let (tx, rx) = std::sync::mpsc::channel();
-        let state = self.state.clone();
         let sink = TuiProgress {
-            state: state.clone(),
+            state: self.state.clone(),
+            log_writer: self.log_writer.clone(),
         };
         let handle = thread::spawn(move || tx.send(f(&sink)));
 
@@ -262,74 +271,80 @@ impl Tui {
             }
 
             if let Ok(result) = rx.try_recv() {
-                self.set_active(false);
+                self.finish_active();
                 disable_raw_mode().into_diagnostic()?;
-                let mut stdout = io::stdout();
-                stdout.execute(LeaveAlternateScreen).into_diagnostic()?;
+                io::stdout()
+                    .execute(LeaveAlternateScreen)
+                    .into_diagnostic()?;
                 handle.join().ok();
-                return result.map_err(|err| miette::Report::new(err));
+                return result.map_err(miette::Report::new);
             }
 
-            if event::poll(Duration::from_millis(120)).into_diagnostic()? {
-                if let Event::Key(key) = event::read().into_diagnostic()? {
-                    if self.handle_key(key) {
-                        break;
-                    }
-                }
+            if event::poll(Duration::from_millis(120)).into_diagnostic()?
+                && let Event::Key(key) = event::read().into_diagnostic()?
+                && self.handle_key(key)
+            {
+                break;
             }
 
             tick = tick.wrapping_add(1);
         }
 
-        self.set_active(false);
+        self.finish_active();
         disable_raw_mode().into_diagnostic()?;
-        let mut stdout = io::stdout();
-        stdout.execute(LeaveAlternateScreen).into_diagnostic()?;
-        Err(miette::Report::msg("aborted"))
+        io::stdout()
+            .execute(LeaveAlternateScreen)
+            .into_diagnostic()?;
+        handle
+            .join()
+            .ok()
+            .and_then(|_| rx.try_recv().ok())
+            .unwrap_or_else(|| Err(KiraError::Filesystem("aborted".to_string())))
+            .map_err(miette::Report::new)
     }
 
     pub fn note(&self, message: &str) {
+        let display = message.trim().to_string();
+        let line = format!("[{}] {}", timestamp(), display);
         if let Ok(mut state) = self.state.lock() {
-            let display = message.trim().to_string();
             state.status = display.clone();
             state.status_level = StatusLevel::Info;
-            push_event(&mut state.events, display.clone());
-            let line = format!("[{}] {}", timestamp(), display);
+            push_event(&mut state.events, display);
             push_log(&mut state.logs, line.clone());
-            append_log_line(&line);
         }
+        append_log_line(&self.log_writer, &line);
     }
 
     pub fn note_warning(&self, message: &str) {
+        let display = message.trim().to_string();
+        let line = format!("[{}] {}", timestamp(), display);
         if let Ok(mut state) = self.state.lock() {
-            let display = message.trim().to_string();
             state.status = display.clone();
             state.status_level = StatusLevel::Warning;
             state.last_warning = Some(Instant::now());
             state.warning_count = state.warning_count.saturating_add(1);
-            push_event(&mut state.events, display.clone());
-            let line = format!("[{}] {}", timestamp(), display);
+            push_event(&mut state.events, display);
             push_log(&mut state.logs, line.clone());
-            append_log_line(&line);
         }
+        append_log_line(&self.log_writer, &line);
     }
 
     pub fn note_error(&self, message: &str) {
+        let display = message.trim().to_string();
+        let line = format!("[{}] {}", timestamp(), display);
         if let Ok(mut state) = self.state.lock() {
-            let display = message.trim().to_string();
             state.status = display.clone();
             state.status_level = StatusLevel::Error;
             state.last_error = Some(Instant::now());
             state.error_count = state.error_count.saturating_add(1);
-            push_event(&mut state.events, display.clone());
-            let line = format!("[{}] {}", timestamp(), display);
+            push_event(&mut state.events, display);
             push_log(&mut state.logs, line.clone());
-            append_log_line(&line);
         }
+        append_log_line(&self.log_writer, &line);
     }
 
     pub fn idle_command(&mut self) -> miette::Result<Option<String>> {
-        self.set_active(false);
+        self.finish_active();
         if let Ok(mut state) = self.state.lock() {
             state.status = "ready".to_string();
             state.view = View::Operational;
@@ -355,17 +370,17 @@ impl Tui {
                     .into_diagnostic()?;
             }
 
-            if event::poll(Duration::from_millis(120)).into_diagnostic()? {
-                if let Event::Key(key) = event::read().into_diagnostic()? {
-                    if matches!(key.code, KeyCode::Enter) {
-                        if let Some(cmd) = self.take_command() {
-                            command = Some(cmd);
-                            break;
-                        }
-                    }
-                    if self.handle_key(key) {
-                        break;
-                    }
+            if event::poll(Duration::from_millis(120)).into_diagnostic()?
+                && let Event::Key(key) = event::read().into_diagnostic()?
+            {
+                if matches!(key.code, KeyCode::Enter)
+                    && let Some(cmd) = self.take_command()
+                {
+                    command = Some(cmd);
+                    break;
+                }
+                if self.handle_key(key) {
+                    break;
                 }
             }
 
@@ -373,30 +388,31 @@ impl Tui {
         }
 
         disable_raw_mode().into_diagnostic()?;
-        let mut stdout = io::stdout();
-        stdout.execute(LeaveAlternateScreen).into_diagnostic()?;
+        io::stdout()
+            .execute(LeaveAlternateScreen)
+            .into_diagnostic()?;
         Ok(command)
     }
 
     pub fn finish_fetch(&mut self, result: &crate::app::FetchResult) -> miette::Result<()> {
-        if let Some(item) = result.items.first() {
-            if let Ok(mut state) = self.state.lock() {
-                let (name, organism) = load_uniprot_details(
-                    item.dataset_type.as_str(),
-                    item.project_path.as_deref(),
-                    item.cache_path.as_deref(),
-                );
-                state.dataset = Some(DatasetInfo {
-                    dataset_type: item.dataset_type.clone(),
-                    id: item.id.clone(),
-                    format: item.format.clone(),
-                    source: Some(item.source.clone()),
-                    name,
-                    organism,
-                });
-                state.view = View::DataFocus;
-                state.input_mode = InputMode::Command;
-            }
+        if let Some(item) = result.items.first()
+            && let Ok(mut state) = self.state.lock()
+        {
+            let (name, organism) = load_uniprot_details(
+                item.dataset_type.as_str(),
+                item.project_path.as_deref(),
+                item.cache_path.as_deref(),
+            );
+            state.dataset = Some(DatasetInfo {
+                dataset_type: item.dataset_type.clone(),
+                id: item.id.clone(),
+                format: item.format.clone(),
+                source: Some(item.source.clone()),
+                name,
+                organism,
+            });
+            state.view = View::DataFocus;
+            state.input_mode = InputMode::Command;
         }
         Ok(())
     }
@@ -430,8 +446,11 @@ impl Tui {
     }
 
     pub fn finish_clear(&mut self) -> miette::Result<()> {
-        if let Ok(mut state) = self.state.lock() {
-            state.store_summary = compute_store_summary().unwrap_or(state.store_summary.clone());
+        if let Some(summary) = compute_store_summary()
+            && let Ok(mut state) = self.state.lock()
+        {
+            state.store_summary = summary;
+            state.summary_updated = Instant::now();
             state.view = View::Operational;
         }
         Ok(())
@@ -458,22 +477,24 @@ impl Tui {
                 })
                 .into_diagnostic()?;
 
-            if event::poll(Duration::from_millis(100)).into_diagnostic()? {
-                if let Event::Key(key) = event::read().into_diagnostic()? {
-                    match key.code {
-                        KeyCode::Char('y') | KeyCode::Char('Y') => break true,
-                        KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => break false,
-                        _ => {}
-                    }
+            if event::poll(Duration::from_millis(100)).into_diagnostic()?
+                && let Event::Key(key) = event::read().into_diagnostic()?
+            {
+                match key.code {
+                    KeyCode::Char('y') | KeyCode::Char('Y') => break true,
+                    KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => break false,
+                    _ => {}
                 }
             }
         };
 
         disable_raw_mode().into_diagnostic()?;
-        let mut stdout = io::stdout();
-        stdout.execute(LeaveAlternateScreen).into_diagnostic()?;
+        io::stdout()
+            .execute(LeaveAlternateScreen)
+            .into_diagnostic()?;
         Ok(confirmed)
     }
+
     fn handle_key(&mut self, key: KeyEvent) -> bool {
         if key.kind != KeyEventKind::Press {
             return false;
@@ -556,11 +577,11 @@ impl Tui {
             KeyCode::Home => self.cursor = 0,
             KeyCode::End => self.cursor = self.input.len(),
             KeyCode::Enter => {
-                if self.input_mode() == InputMode::Search {
-                    if let Some(best) = self.best_history_match() {
-                        self.set_input_text(&best);
-                        self.set_input_mode(InputMode::Command);
-                    }
+                if self.input_mode() == InputMode::Search
+                    && let Some(best) = self.best_history_match()
+                {
+                    self.set_input_text(&best);
+                    self.set_input_mode(InputMode::Command);
                 }
             }
             KeyCode::Backspace => {
@@ -623,7 +644,26 @@ impl Tui {
         }
     }
 
+    fn finish_active(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.active = false;
+            state.finished = true;
+        }
+    }
+
     fn refresh_metrics(&self) {
+        let needs_summary = {
+            if let Ok(state) = self.state.lock() {
+                state.summary_updated.elapsed() >= SUMMARY_TTL
+            } else {
+                false
+            }
+        };
+        let new_summary = if needs_summary {
+            compute_store_summary()
+        } else {
+            None
+        };
         if let Ok(mut state) = self.state.lock() {
             if state.active {
                 let elapsed = state.started.elapsed().as_secs_f64().max(0.1);
@@ -635,8 +675,9 @@ impl Tui {
                 state.hint_index = (state.hint_index + 1) % HINTS.len().max(1);
                 state.last_hint_update = Instant::now();
             }
-            if let Some(summary) = compute_store_summary() {
+            if let Some(summary) = new_summary {
                 state.store_summary = summary;
+                state.summary_updated = Instant::now();
             }
         }
     }
@@ -711,89 +752,11 @@ impl Tui {
 
     fn autocomplete(&mut self) -> String {
         let current = self.input.trim();
-        if current.starts_with("pro") && !current.contains(':') {
-            return "protein:".to_string();
+        if current.is_empty() {
+            return String::new();
         }
-        if current.starts_with("gen") && !current.contains(':') {
-            return "genome:".to_string();
-        }
-        if current.starts_with("srr") && !current.contains(':') {
-            return "srr:".to_string();
-        }
-        if current.starts_with("uni") && !current.contains(':') {
-            return "uniprot:".to_string();
-        }
-        if current.starts_with("expr10") && !current.contains(':') {
-            return "expression10x:".to_string();
-        }
-        if current.starts_with("expr") && !current.contains(':') {
-            return "expression:".to_string();
-        }
-        if current.starts_with("doi") && !current.contains(':') {
-            return "doi:".to_string();
-        }
-        if current.starts_with("go") && !current.contains(':') {
-            return "go".to_string();
-        }
-        if current.starts_with("kegg") && !current.contains(':') {
-            return "kegg".to_string();
-        }
-        if current.starts_with("react") && !current.contains(':') {
-            return "reactome".to_string();
-        }
-        if current.starts_with("init") {
-            return "init".to_string();
-        }
-        if current.starts_with("f") {
-            return "fetch ".to_string();
-        }
-        if current.starts_with("i") {
-            return "info ".to_string();
-        }
-        if current.starts_with("l") {
-            return "list".to_string();
-        }
-        if current.starts_with("c") {
-            return "clear".to_string();
-        }
-        if current.starts_with("tools i") {
-            return "tools install-sra".to_string();
-        }
-        if current.starts_with("init") {
-            return "init".to_string();
-        }
-        if current.starts_with("fetch pro") {
-            return "fetch protein:".to_string();
-        }
-        if current.starts_with("fetch gen") {
-            return "fetch genome:".to_string();
-        }
-        if current.starts_with("fetch srr") {
-            return "fetch srr:".to_string();
-        }
-        if current.starts_with("fetch uni") {
-            return "fetch uniprot:".to_string();
-        }
-        if current.starts_with("fetch expr10") {
-            return "fetch expression10x:".to_string();
-        }
-        if current.starts_with("fetch expr") {
-            return "fetch expression:".to_string();
-        }
-        if current.starts_with("fetch doi") {
-            return "fetch doi:".to_string();
-        }
-        if current.starts_with("fetch go") {
-            return "fetch go".to_string();
-        }
-        if current.starts_with("fetch kegg") {
-            return "fetch kegg".to_string();
-        }
-        if current.starts_with("fetch react") {
-            return "fetch reactome".to_string();
-        }
-        if current.starts_with("tools install") {
-            return "tools install-sra".to_string();
+        if let Some(suggestion) = autocomplete_match(current) {
+            return suggestion;
         }
         self.best_history_match()
             .unwrap_or_else(|| current.to_string())
@@ -822,6 +785,55 @@ impl Tui {
         let next = (self.log_scroll as i16 + delta).clamp(0, max_scroll);
         self.log_scroll = next as u16;
     }
+}
+
+fn autocomplete_match(current: &str) -> Option<String> {
+    const PREFIX_RULES: &[(&str, &str)] = &[
+        ("fetch protein", "fetch protein:"),
+        ("fetch genome", "fetch genome:"),
+        ("fetch srr", "fetch srr:"),
+        ("fetch uniprot", "fetch uniprot:"),
+        ("fetch expression10x", "fetch expression10x:"),
+        ("fetch expression", "fetch expression:"),
+        ("fetch doi", "fetch doi:"),
+        ("fetch go", "fetch go"),
+        ("fetch kegg", "fetch kegg"),
+        ("fetch reactome", "fetch reactome"),
+        ("tools install-sra", "tools install-sra"),
+        ("tools install", "tools install-sra"),
+        ("tools", "tools install-sra"),
+        ("init", "init"),
+        ("list", "list"),
+        ("info", "info "),
+        ("clear", "clear"),
+        ("fetch", "fetch "),
+    ];
+    for (prefix, replacement) in PREFIX_RULES {
+        if current.starts_with(prefix) || prefix.starts_with(current) {
+            return Some((*replacement).to_string());
+        }
+    }
+    if current.contains(':') {
+        return None;
+    }
+    const TOKEN_RULES: &[(&str, &str)] = &[
+        ("protein", "protein:"),
+        ("genome", "genome:"),
+        ("uniprot", "uniprot:"),
+        ("expression10x", "expression10x:"),
+        ("expression", "expression:"),
+        ("doi", "doi:"),
+        ("srr", "srr:"),
+        ("reactome", "reactome"),
+        ("kegg", "kegg"),
+        ("go", "go"),
+    ];
+    for (prefix, replacement) in TOKEN_RULES {
+        if prefix.starts_with(current) {
+            return Some((*replacement).to_string());
+        }
+    }
+    None
 }
 
 fn draw_ui(
@@ -1022,7 +1034,7 @@ fn draw_help(frame: &mut ratatui::Frame) {
 }
 
 fn draw_header(state: &AppState, kind: ProgressSinkKind, tick: usize) -> Paragraph<'static> {
-    let hb = if tick % 2 == 0 { "*" } else { " " };
+    let hb = if tick.is_multiple_of(2) { "*" } else { " " };
     let cache_label = if state.store_summary.cache_ok {
         "cache OK"
     } else {
@@ -1274,10 +1286,10 @@ fn draw_command_line(
     frame.render_widget(para, area);
 
     let now_ms = SystemTime::now()
-        .duration_since(SystemTime::UNIX_EPOCH)
+        .duration_since(UNIX_EPOCH)
         .unwrap_or(Duration::from_millis(0))
         .as_millis();
-    let blink_on = (now_ms / 700) % 2 == 0;
+    let blink_on = (now_ms / 700).is_multiple_of(2);
     if blink_on {
         let mut cursor_x = area
             .x
@@ -1320,23 +1332,16 @@ fn command_preview(tui: &Tui, state: &AppState) -> String {
     if raw.is_empty() {
         return "ready".to_string();
     }
-    if raw.starts_with("protein:") {
+    if raw.starts_with("protein:")
+        || raw.starts_with("genome:")
+        || raw.starts_with("doi:")
+        || raw.starts_with("expression:")
+        || raw.starts_with("expression10x:")
+        || raw.starts_with("uniprot:")
+        || raw.starts_with("srr:")
+        || matches!(raw, "go" | "kegg" | "reactome")
+    {
         return format!("fetch {}", raw);
-    }
-    if raw.starts_with("genome:") {
-        return format!("fetch {}", raw);
-    }
-    if raw.starts_with("doi:") {
-        return format!("fetch {}", raw);
-    }
-    if raw.starts_with("expression:") || raw.starts_with("expression10x:") {
-        return format!("fetch {}", raw);
-    }
-    if matches!(raw, "go" | "kegg" | "reactome") {
-        return format!("fetch {}", raw);
-    }
-    if raw.starts_with("fetch") || raw.starts_with("list") {
-        return raw.to_string();
     }
     raw.to_string()
 }
@@ -1362,15 +1367,13 @@ fn derive_status_level(state: &AppState) -> StatusLevel {
     let now = Instant::now();
     if state
         .last_error
-        .map(|ts| now.duration_since(ts) <= Duration::from_secs(60))
-        .unwrap_or(false)
+        .is_some_and(|ts| now.duration_since(ts) <= Duration::from_secs(60))
     {
         return StatusLevel::Error;
     }
     if state
         .last_warning
-        .map(|ts| now.duration_since(ts) <= Duration::from_secs(60))
-        .unwrap_or(false)
+        .is_some_and(|ts| now.duration_since(ts) <= Duration::from_secs(60))
     {
         return StatusLevel::Warning;
     }
@@ -1378,58 +1381,42 @@ fn derive_status_level(state: &AppState) -> StatusLevel {
 }
 
 fn status_suffix(state: &AppState, level: StatusLevel) -> String {
-    match level {
-        StatusLevel::Warning => {
-            let count = state.warning_count;
-            if count > 0 {
-                format!(
-                    "({count} warning{} seen recently)",
-                    if count == 1 { "" } else { "s" }
-                )
-            } else {
-                String::new()
-            }
-        }
-        StatusLevel::Error => {
-            let count = state.error_count;
-            if count > 0 {
-                format!(
-                    "({count} error{} seen recently)",
-                    if count == 1 { "" } else { "s" }
-                )
-            } else {
-                String::new()
-            }
-        }
-        StatusLevel::Info => String::new(),
+    let count = match level {
+        StatusLevel::Warning => state.warning_count,
+        StatusLevel::Error => state.error_count,
+        StatusLevel::Info => return String::new(),
+    };
+    if count == 0 {
+        return String::new();
     }
+    let kind = if matches!(level, StatusLevel::Warning) {
+        "warning"
+    } else {
+        "error"
+    };
+    let plural = if count == 1 { "" } else { "s" };
+    format!("({count} {kind}{plural} seen recently)")
 }
 
 fn confidence_for(phase: Phase) -> &'static str {
     match phase {
-        Phase::Resolve => "Low",
-        Phase::Prepare => "Low",
+        Phase::Resolve | Phase::Prepare => "Low",
         Phase::Fetch => "Medium",
-        Phase::Verify => "High",
-        Phase::Store => "High",
+        Phase::Verify | Phase::Store => "High",
     }
 }
 
 fn parse_phase(message: &str) -> Option<(Phase, &str)> {
-    if let Some(rest) = message.strip_prefix("phase=Resolve;") {
-        return Some((Phase::Resolve, rest.trim()));
-    }
-    if let Some(rest) = message.strip_prefix("phase=Prepare;") {
-        return Some((Phase::Prepare, rest.trim()));
-    }
-    if let Some(rest) = message.strip_prefix("phase=Fetch;") {
-        return Some((Phase::Fetch, rest.trim()));
-    }
-    if let Some(rest) = message.strip_prefix("phase=Verify;") {
-        return Some((Phase::Verify, rest.trim()));
-    }
-    if let Some(rest) = message.strip_prefix("phase=Store;") {
-        return Some((Phase::Store, rest.trim()));
+    for (prefix, phase) in [
+        ("phase=Resolve;", Phase::Resolve),
+        ("phase=Prepare;", Phase::Prepare),
+        ("phase=Fetch;", Phase::Fetch),
+        ("phase=Verify;", Phase::Verify),
+        ("phase=Store;", Phase::Store),
+    ] {
+        if let Some(rest) = message.strip_prefix(prefix) {
+            return Some((phase, rest.trim()));
+        }
     }
     None
 }
@@ -1480,7 +1467,7 @@ fn push_log(buffer: &mut VecDeque<String>, item: String) {
 fn timestamp() -> String {
     let now = SystemTime::now();
     let secs = now
-        .duration_since(SystemTime::UNIX_EPOCH)
+        .duration_since(UNIX_EPOCH)
         .unwrap_or(Duration::from_secs(0))
         .as_secs();
     let mins = (secs / 60) % 60;
@@ -1494,7 +1481,7 @@ fn fuzzy_score(needle: &str, hay: &str) -> Option<usize> {
     let mut iter = hay.chars();
     for ch in needle.chars() {
         let mut found = false;
-        while let Some(h) = iter.next() {
+        for h in iter.by_ref() {
             score += 1;
             if h.eq_ignore_ascii_case(&ch) {
                 found = true;
@@ -1524,17 +1511,15 @@ fn compute_store_summary() -> Option<StoreSummary> {
 }
 
 fn dir_size(path: &std::path::Path) -> Option<u64> {
+    if !path.exists() {
+        return Some(0);
+    }
     let mut total = 0u64;
-    let mut stack = vec![path.to_path_buf()];
-    while let Some(path) = stack.pop() {
-        let entries = std::fs::read_dir(&path).ok()?;
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                stack.push(p);
-            } else if let Ok(meta) = entry.metadata() {
-                total = total.saturating_add(meta.len());
-            }
+    for entry in WalkDir::new(path).into_iter().filter_map(|e| e.ok()) {
+        if entry.file_type().is_file()
+            && let Ok(meta) = entry.metadata()
+        {
+            total = total.saturating_add(meta.len());
         }
     }
     Some(total)
@@ -1570,23 +1555,27 @@ fn load_log_history() -> VecDeque<String> {
     buffer
 }
 
-fn append_log_line(line: &str) {
-    let Some(path) = log_file_path() else {
-        return;
-    };
+fn open_log_writer() -> Option<BufWriter<fs::File>> {
+    let path = log_file_path()?;
     if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        let _ = fs::create_dir_all(parent);
     }
-    if let Ok(mut file) = std::fs::OpenOptions::new()
+    OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
-    {
-        let _ = writeln!(file, "{line}");
-    }
+        .ok()
+        .map(BufWriter::new)
 }
 
-fn log_file_path() -> Option<std::path::PathBuf> {
+fn append_log_line(writer: &Mutex<Option<BufWriter<fs::File>>>, line: &str) {
+    let Ok(mut guard) = writer.lock() else { return };
+    let Some(w) = guard.as_mut() else { return };
+    let _ = writeln!(w, "{line}");
+    let _ = w.flush();
+}
+
+fn log_file_path() -> Option<PathBuf> {
     let store = Store::new().ok()?;
     Some(
         store
@@ -1605,27 +1594,20 @@ fn load_uniprot_details(
     if dataset_type != "uniprot" {
         return (None, None);
     }
-    let mut paths = Vec::new();
-    if let Some(path) = project_path {
-        paths.push(path.to_string());
-    }
-    if let Some(path) = cache_path {
-        paths.push(path.to_string());
-    }
-    for base in paths {
-        let meta_path = std::path::Path::new(&base).join("metadata.json");
-        if let Ok(content) = std::fs::read_to_string(&meta_path) {
-            if let Ok(value) = serde_json::from_str::<Value>(&content) {
-                let name = value
-                    .get("protein_name")
-                    .and_then(|v| v.as_str())
-                    .map(|v| v.to_string());
-                let organism = value
-                    .get("organism")
-                    .and_then(|v| v.as_str())
-                    .map(|v| v.to_string());
-                return (name, organism);
-            }
+    for base in [project_path, cache_path].iter().copied().flatten() {
+        let meta_path = std::path::Path::new(base).join("metadata.json");
+        if let Ok(content) = std::fs::read_to_string(&meta_path)
+            && let Ok(value) = serde_json::from_str::<Value>(&content)
+        {
+            let name = value
+                .get("protein_name")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            let organism = value
+                .get("organism")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            return (name, organism);
         }
     }
     (None, None)
