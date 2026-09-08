@@ -52,7 +52,7 @@ enum Commands {
     Doctor,
     #[command(about = "Rebuild local SQLite index from project metadata")]
     Reindex,
-    #[command(about = "Full-text search across indexed metadata")]
+    #[command(about = "Search indexed metadata (id, name, organism, source)")]
     Search(SearchArgs),
     #[command(about = "List cross-references for a dataset")]
     Xref(XrefArgs),
@@ -60,17 +60,19 @@ enum Commands {
     Tree(TreeArgs),
     #[command(about = "Sequence statistics for FASTA/FASTQ (gz supported)")]
     Stats(StatsArgs),
-    #[command(about = "Extract region from FASTA")]
+    #[command(about = "Extract region from FASTA (uses .fai index when present)")]
     Region(RegionArgs),
-    #[command(about = "Convert between CIF and PDB")]
+    #[command(about = "Convert between mmCIF and PDB")]
     Convert(ConvertArgs),
-    #[command(about = "Export Snakefile / citations / Dockerfile")]
+    #[command(
+        about = "Export manifest / Snakefile / Nextflow samplesheet / citations / Dockerfile"
+    )]
     Export(ExportArgs),
     #[command(about = "Remove project datasets not present in kira-bm.json")]
     Prune,
-    #[command(about = "Garbage collect cache to a size limit (LRU)")]
+    #[command(about = "Garbage collect cache to a size limit (least recently used first)")]
     Gc(GcArgs),
-    #[command(about = "Manage user settings (mirrors, credentials)")]
+    #[command(about = "Manage user settings (download mirrors)")]
     Settings(SettingsArgs),
 }
 
@@ -129,7 +131,9 @@ struct ExportArgs {
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
 enum ExportTarget {
+    Manifest,
     Snakemake,
+    Nextflow,
     Bibtex,
     Ris,
     Dockerfile,
@@ -149,14 +153,12 @@ struct SettingsArgs {
 
 #[derive(Subcommand)]
 enum SettingsAction {
-    #[command(about = "Show resolved user settings (mirrors, credential keys)")]
+    #[command(about = "Show resolved user settings")]
     Show,
-    #[command(about = "Add a URL mirror prefix replacement")]
+    #[command(about = "Add a URL mirror prefix replacement (applied to every download)")]
     AddMirror { from: String, to: String },
     #[command(about = "Remove a mirror by from-prefix")]
     RemoveMirror { from: String },
-    #[command(about = "Set a credential (stored in user config, not env)")]
-    SetCredential { key: String, value: String },
 }
 
 #[derive(Args)]
@@ -173,21 +175,15 @@ enum ToolsCommand {
 
 #[derive(Subcommand)]
 enum DataCommand {
-    #[command(about = "Fetch datasets")]
     Fetch(FetchArgs),
-    #[command(about = "Fetch datasets (alias of fetch)")]
     Add(FetchArgs),
-    #[command(about = "List locally available datasets")]
     List,
-    #[command(about = "Show dataset info")]
     Info(InfoArgs),
-    #[command(about = "Clear project-local store")]
     Clear,
-    #[command(about = "Generate kira-bm.json from local store")]
     Init,
 }
 
-#[derive(Args, Clone)]
+#[derive(Args, Clone, Default)]
 struct FetchArgs {
     specifier: Option<String>,
 
@@ -208,6 +204,10 @@ struct FetchArgs {
 
     #[arg(long)]
     dry_run: bool,
+
+    /// For expression: also download per-sample supplementary files
+    #[arg(long)]
+    samples: bool,
 }
 
 #[derive(Args)]
@@ -226,21 +226,12 @@ fn main() -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// 1 = local/usage error, 2 = not found / nothing to do, 3 = remote service
+/// or external tool failure (retry later).
 fn map_exit_code(error: &KiraError) -> u8 {
     match error {
-        KiraError::DatasetNotFound(_) => 2,
-        KiraError::MissingConfig => 2,
-        KiraError::NcbiHttp(_)
-        | KiraError::NcbiStatus { .. }
-        | KiraError::RcsbHttp(_)
-        | KiraError::RcsbStatus { .. }
-        | KiraError::UniprotHttp(_)
-        | KiraError::UniprotStatus { .. }
-        | KiraError::CrossrefHttp(_)
-        | KiraError::CrossrefStatus { .. }
-        | KiraError::MissingTool(_)
-        | KiraError::SrrConversion(_) => 3,
-        KiraError::DoiResolution(_) => 2,
+        KiraError::DatasetNotFound(_) | KiraError::MissingConfig | KiraError::DoiResolution(_) => 2,
+        e if e.is_network_or_tool() => 3,
         _ => 1,
     }
 }
@@ -286,115 +277,80 @@ fn run() -> miette::Result<()> {
         Some(Commands::Settings(args)) => run_settings(args),
         None => {
             if matches!(output_mode, OutputMode::Interactive) {
-                if let Ok(resolved) = ConfigLoader::resolve(None) {
-                    let app = App::with_default_http_providers(store.clone()).into_diagnostic()?;
-                    let mut tui = Tui::new(ProgressSinkKind::Fetch);
-                    if let SrrToolStatus::Missing { .. } = SystemSrrClient::new().tool_status() {
-                        tui.note_warning(
-                            "warning: SRR identifiers require the external NCBI SRA Toolkit (sratools https://github.com/ncbi/sra-tools ).",
-                        );
-                        tui.note_warning(
-                            "warning: The toolkit is not bundled. Please install it separately if needed.",
-                        );
-                    }
-                    let fetch_options = FetchOptions {
-                        force: false,
-                        no_cache: false,
-                        dry_run: false,
-                    };
-                    let result = tui.run(move |sink| {
-                        app.fetch(
-                            None,
-                            Some(&resolved),
-                            FetchOverrides::default(),
-                            fetch_options,
-                            sink,
-                        )
-                    });
-                    match result {
-                        Ok(result) => {
-                            tui.finish_fetch(&result)?;
-                            print_fetch_summary(&result);
-                            Ok(())
-                        }
-                        Err(err) => {
-                            let mut tui = Tui::new(ProgressSinkKind::Fetch);
-                            tui.note_error(&format!("error: {err}"));
-                            loop {
-                                let command = tui.idle_command()?;
-                                let Some(command) = command else {
-                                    break Ok(());
-                                };
-                                if command.trim_start().starts_with("tools ") {
-                                    if let Err(err) = run_tools_from_line(&command) {
-                                        tui.note_error(&format!("error: {err}"));
-                                    }
-                                    continue;
-                                }
-                                let data_command = match parse_tui_command(&command) {
-                                    Ok(cmd) => cmd,
-                                    Err(err) => {
-                                        tui.note_error(&format!("error: {err}"));
-                                        continue;
-                                    }
-                                };
-                                let keep_open = matches!(
-                                    data_command,
-                                    DataCommand::Fetch(_) | DataCommand::Add(_)
-                                );
-                                if let Err(err) =
-                                    run_data_command(data_command, store.clone(), output_mode)
-                                {
-                                    tui.note_error(&format!("error: {err}"));
-                                }
-                                if !keep_open {
-                                    break Ok(());
-                                }
-                            }
-                        }
-                    }
-                } else {
-                    let mut tui = Tui::new(ProgressSinkKind::Fetch);
-                    if let SrrToolStatus::Missing { .. } = SystemSrrClient::new().tool_status() {
-                        tui.note_warning(
-                            "warning: SRR identifiers require the external NCBI SRA Toolkit (sratools https://github.com/ncbi/sra-tools ).",
-                        );
-                        tui.note_warning(
-                            "warning: The toolkit is not bundled. Please install it separately if needed.",
-                        );
-                    }
-                    loop {
-                        let command = tui.idle_command()?;
-                        let Some(command) = command else {
-                            break Ok(());
-                        };
-                        if command.trim_start().starts_with("tools ") {
-                            run_tools_from_line(&command)?;
-                            continue;
-                        }
-                        let data_command = match parse_tui_command(&command) {
-                            Ok(cmd) => cmd,
-                            Err(err) => {
-                                tui.note_error(&format!("error: {err}"));
-                                continue;
-                            }
-                        };
-                        let keep_open =
-                            matches!(data_command, DataCommand::Fetch(_) | DataCommand::Add(_));
-                        if let Err(err) = run_data_command(data_command, store.clone(), output_mode)
-                        {
-                            tui.note_error(&format!("error: {err}"));
-                        }
-                        if !keep_open {
-                            break Ok(());
-                        }
-                    }
-                }
+                run_interactive_shell(store, output_mode)
             } else {
                 Err(miette::Report::msg(
                     "command required (try `kira-bm --help`)",
                 ))
             }
+        }
+    }
+}
+
+fn sra_warnings(tui: &Tui) {
+    if let SrrToolStatus::Missing { .. } = SystemSrrClient::new().tool_status() {
+        tui.note_warning(
+            "note: SRA Toolkit (prefetch/fasterq-dump) not found; srr: runs are fetched from ENA when mirrored there.",
+        );
+    }
+}
+
+fn run_interactive_shell(store: Store, output_mode: OutputMode) -> miette::Result<()> {
+    let mut tui = Tui::new(ProgressSinkKind::Fetch);
+    sra_warnings(&tui);
+    if let Ok(resolved) = ConfigLoader::resolve(None) {
+        let app = App::with_default_http_providers(store.clone()).into_diagnostic()?;
+        let result = tui.run(move |sink| {
+            app.fetch(
+                None,
+                Some(&resolved),
+                FetchOverrides::default(),
+                FetchOptions::default(),
+                sink,
+            )
+        });
+        match result {
+            Ok(result) => {
+                tui.finish_fetch(&result)?;
+                print_fetch_summary(&result);
+                if result.failed > 0 {
+                    for item in result.errors() {
+                        tui.note_error(&format!(
+                            "error: {}:{}: {}",
+                            item.dataset_type,
+                            item.id,
+                            item.error.as_deref().unwrap_or("")
+                        ));
+                    }
+                }
+            }
+            Err(err) => tui.note_error(&format!("error: {err}")),
+        }
+    }
+    loop {
+        let command = tui.idle_command()?;
+        let Some(command) = command else {
+            break Ok(());
+        };
+        if command.trim_start().starts_with("tools ") {
+            if let Err(err) = run_tools_from_line(&command) {
+                tui.note_error(&format!("error: {err}"));
+            }
+            continue;
+        }
+        let data_command = match parse_tui_command(&command) {
+            Ok(cmd) => cmd,
+            Err(err) => {
+                tui.note_error(&format!("error: {err}"));
+                continue;
+            }
+        };
+        let keep_open = matches!(data_command, DataCommand::Fetch(_) | DataCommand::Add(_));
+        if let Err(err) = run_data_command(data_command, store.clone(), output_mode) {
+            tui.note_error(&format!("error: {err}"));
+        }
+        if !keep_open {
+            break Ok(());
         }
     }
 }
@@ -409,55 +365,23 @@ fn run_data_command(
             let app = App::with_default_http_providers(store).into_diagnostic()?;
             run_fetch(args, app, output_mode)
         }
-        DataCommand::List => {
-            let app = App::new(
-                store,
-                NopNcbi,
-                NopRcsb,
-                NopSrr,
-                NopUniprot,
-                NopGeo,
-                NopKnowledge,
-            );
-            run_list(app, output_mode)
-        }
-        DataCommand::Info(args) => {
-            let app = App::new(
-                store,
-                NopNcbi,
-                NopRcsb,
-                NopSrr,
-                NopUniprot,
-                NopGeo,
-                NopKnowledge,
-            );
-            run_info(args, app, output_mode)
-        }
-        DataCommand::Clear => {
-            let app = App::new(
-                store,
-                NopNcbi,
-                NopRcsb,
-                NopSrr,
-                NopUniprot,
-                NopGeo,
-                NopKnowledge,
-            );
-            run_clear(app, output_mode)
-        }
-        DataCommand::Init => {
-            let app = App::new(
-                store,
-                NopNcbi,
-                NopRcsb,
-                NopSrr,
-                NopUniprot,
-                NopGeo,
-                NopKnowledge,
-            );
-            run_init(app, output_mode)
-        }
+        DataCommand::List => run_list(nop_app(store), output_mode),
+        DataCommand::Info(args) => run_info(args, nop_app(store), output_mode),
+        DataCommand::Clear => run_clear(nop_app(store), output_mode),
+        DataCommand::Init => run_init(nop_app(store), output_mode),
     }
+}
+
+fn nop_app(store: Store) -> App<NopNcbi, NopRcsb, NopSrr, NopUniprot, NopGeo, NopKnowledge> {
+    App::new(
+        store,
+        NopNcbi,
+        NopRcsb,
+        NopSrr,
+        NopUniprot,
+        NopGeo,
+        NopKnowledge,
+    )
 }
 
 fn print_fetch_summary(result: &kira_biodata_manager::app::FetchResult) {
@@ -467,26 +391,30 @@ fn print_fetch_summary(result: &kira_biodata_manager::app::FetchResult) {
     let red = "\x1b[31m";
     let reset = "\x1b[0m";
 
+    let ok = result.items.len() - result.failed;
     println!("{cyan}📦 KIRA-BM summary{reset}");
-    println!(
-        "{green}✅ Downloaded datasets: {}{reset}",
-        result.items.len()
-    );
-    println!("{yellow}⚠️ Errors: 0{reset}");
+    println!("{green}✅ Datasets ready: {ok}{reset}");
+    if result.failed > 0 {
+        println!("{red}❌ Errors: {}{reset}", result.failed);
+    } else {
+        println!("{yellow}⚠️ Errors: 0{reset}");
+    }
 
     for item in &result.items {
         let action = item.action.as_str();
-        let (icon, color) = if action.contains("cache") {
-            ("♻️", green)
-        } else if action.contains("download") || action.contains("fetched") {
-            ("⬇️", cyan)
-        } else {
-            ("•", yellow)
+        let (icon, color) = match action {
+            "error" => ("❌", red),
+            "cache" | "project" => ("♻️", green),
+            "download" => ("⬇️", cyan),
+            _ => ("•", yellow),
         };
         println!(
             "{color}{icon} {} {} ({}){reset}",
             item.dataset_type, item.id, action
         );
+        if let Some(err) = &item.error {
+            println!("{red}   ⚠ {err}{reset}");
+        }
         if let Some(path) = &item.project_path {
             println!("{color}   📁 project: {path}{reset}");
         }
@@ -494,8 +422,6 @@ fn print_fetch_summary(result: &kira_biodata_manager::app::FetchResult) {
             println!("{color}   🗃️  cache: {path}{reset}");
         }
     }
-
-    let _ = red;
 }
 
 fn parse_tui_command(input: &str) -> miette::Result<DataCommand> {
@@ -510,30 +436,28 @@ fn parse_tui_command(input: &str) -> miette::Result<DataCommand> {
     }
 
     if parts.is_empty() {
-        return Ok(DataCommand::Fetch(FetchArgs {
-            specifier: None,
-            config: None,
-            format: None,
-            paired: false,
-            force: false,
-            no_cache: false,
-            dry_run: false,
-        }));
+        return Ok(DataCommand::Fetch(FetchArgs::default()));
     }
 
     let command = parts[0];
     let rest = &parts[1..];
+    let flags = |rest: &[&str], spec: Option<String>| FetchArgs {
+        specifier: spec,
+        force: rest.contains(&"--force"),
+        no_cache: rest.contains(&"--no-cache"),
+        dry_run: rest.contains(&"--dry-run"),
+        paired: rest.contains(&"--paired"),
+        samples: rest.contains(&"--samples"),
+        ..FetchArgs::default()
+    };
 
     match command {
-        "fetch" | "add" => Ok(DataCommand::Fetch(FetchArgs {
-            specifier: rest.first().map(|s| s.to_string()),
-            config: None,
-            format: None,
-            paired: false,
-            force: false,
-            no_cache: false,
-            dry_run: false,
-        })),
+        "fetch" | "add" => Ok(DataCommand::Fetch(flags(
+            rest,
+            rest.iter()
+                .find(|s| !s.starts_with("--"))
+                .map(|s| s.to_string()),
+        ))),
         "list" => Ok(DataCommand::List),
         "info" => {
             let spec = rest
@@ -546,16 +470,11 @@ fn parse_tui_command(input: &str) -> miette::Result<DataCommand> {
         "clear" => Ok(DataCommand::Clear),
         "init" => Ok(DataCommand::Init),
         _ => {
-            if command.contains(':') || matches!(command, "go" | "kegg" | "reactome") {
-                Ok(DataCommand::Fetch(FetchArgs {
-                    specifier: Some(command.to_string()),
-                    config: None,
-                    format: None,
-                    paired: false,
-                    force: false,
-                    no_cache: false,
-                    dry_run: false,
-                }))
+            if command.contains(':')
+                || matches!(command, "go" | "kegg" | "reactome")
+                || command.starts_with("go@")
+            {
+                Ok(DataCommand::Fetch(flags(rest, Some(command.to_string()))))
             } else {
                 Err(miette::Report::msg("unknown command"))
             }
@@ -649,10 +568,11 @@ impl UniprotClient for NopUniprot {
 }
 
 impl GeoClient for NopGeo {
-    fn fetch_soft_text(
+    fn fetch_soft(
         &self,
         _accession: &kira_biodata_manager::domain::GeoSeriesAccession,
-    ) -> Result<String, KiraError> {
+        _destination: &std::path::Path,
+    ) -> Result<(), KiraError> {
         Err(KiraError::GeoHttp("GEO client not configured".to_string()))
     }
 
@@ -662,7 +582,11 @@ impl GeoClient for NopGeo {
 }
 
 impl KnowledgeClient for NopKnowledge {
-    fn download_go(&self, _destination: &std::path::Path) -> Result<Vec<u8>, KiraError> {
+    fn download_go(
+        &self,
+        _release: Option<&str>,
+        _destination: &std::path::Path,
+    ) -> Result<Vec<u8>, KiraError> {
         Err(KiraError::KnowledgeHttp(
             "knowledge client not configured".to_string(),
         ))
@@ -713,6 +637,7 @@ fn run_fetch<
         force,
         no_cache,
         dry_run,
+        samples,
     } = args;
 
     let specifier = specifier
@@ -728,24 +653,19 @@ fn run_fetch<
         None
     };
 
-    if requires_srr_tools(specifier.as_ref(), resolved_config.as_ref()) {
-        let status = SystemSrrClient::new().tool_status();
-        if let SrrToolStatus::Missing { message } = status {
-            return Err(miette::Report::msg(format!(
-                "SRA tools not available: {message}\n\nInstall:\n  kira-bm tools install-sra\n\nAfter installing, add the SRA Toolkit directory to PATH and restart your terminal."
-            )));
-        }
-    } else if let SrrToolStatus::Missing { .. } = SystemSrrClient::new().tool_status() {
+    if requires_srr_tools(specifier.as_ref(), resolved_config.as_ref())
+        && let SrrToolStatus::Missing { message } = SystemSrrClient::new().tool_status()
+    {
         eprintln!(
-            "warning: SRR identifiers require the external NCBI SRA Toolkit (sratools https://github.com/ncbi/sra-tools )."
+            "note: SRA Toolkit not available ({message}); srr: runs are fetched from ENA when mirrored there, otherwise run `kira-bm tools install-sra`."
         );
-        eprintln!("warning: The toolkit is not bundled. Please install it separately if needed.");
     }
 
     let fetch_options = FetchOptions {
         force,
         no_cache,
         dry_run,
+        geo_samples: samples,
     };
     let overrides = build_overrides(specifier.as_ref(), format, paired)?;
 
@@ -761,18 +681,14 @@ fn run_fetch<
                 )
                 .into_diagnostic()?;
             JsonOutput::print_fetch(&result).into_diagnostic()?;
+            if result.failed > 0 {
+                return Err(KiraError::PartialFailure(result.failed)).into_diagnostic();
+            }
             Ok(())
         }
         OutputMode::Interactive => {
             let mut tui = Tui::new(ProgressSinkKind::Fetch);
-            if let SrrToolStatus::Missing { .. } = SystemSrrClient::new().tool_status() {
-                tui.note_warning(
-                    "warning: SRR identifiers require the external NCBI SRA Toolkit (sratools https://github.com/ncbi/sra-tools ).",
-                );
-                tui.note_warning(
-                    "warning: The toolkit is not bundled. Please install it separately if needed.",
-                );
-            }
+            sra_warnings(&tui);
             let result = tui.run(move |sink| {
                 app.fetch(
                     specifier,
@@ -785,13 +701,17 @@ fn run_fetch<
             match result {
                 Ok(result) => {
                     tui.finish_fetch(&result)?;
+                    print_fetch_summary(&result);
+                    if result.failed > 0 {
+                        return Err(KiraError::PartialFailure(result.failed)).into_diagnostic();
+                    }
                     Ok(())
                 }
                 Err(err) => {
                     let mut tui = Tui::new(ProgressSinkKind::Fetch);
                     tui.note_error(&format!("error: {err}"));
                     tui.idle_command().ok();
-                    Ok(())
+                    Err(err)
                 }
             }
         }
@@ -815,12 +735,14 @@ fn run_tools(args: ToolsArgs) -> miette::Result<()> {
     match args.command {
         ToolsCommand::InstallSra => {
             println!(
-                "Optional external dependency required for the optional `srr:<SRR_ID>` dataset feature.\n\n\
-Install (official NCBI releases):\n  https://github.com/ncbi/sra-tools/wiki/02.-Installing-SRA-Toolkit\n\n\
-After installation, add the SRA Toolkit `bin` directory to PATH\n\
-and restart your terminal.\n\n\
-If the user uses `srr:` datasets, the following external utilities are required:\n\
-  - prefetch\n- fasterq-dump\n"
+                "Optional external dependency for `srr:<RUN>` datasets.\n\n\
+kira-bm first tries the ENA FASTQ mirror (no tools needed, MD5-verified .fastq.gz).\n\
+Runs that ENA does not mirror are fetched with the NCBI SRA Toolkit:\n\n\
+  https://github.com/ncbi/sra-tools/wiki/02.-Installing-SRA-Toolkit\n\n\
+After installation, add the SRA Toolkit `bin` directory to PATH and restart\n\
+your terminal. Required utilities:\n\
+  - prefetch\n  - fasterq-dump\n\n\
+Optional: set NCBI_API_KEY (10 req/s instead of 3) and NCBI_EMAIL for E-utilities.\n"
             );
             Ok(())
         }
@@ -879,46 +801,11 @@ fn build_overrides(
                 }
             });
         }
-        Some(DatasetSpecifier::Uniprot(_)) => {
-            return Err(KiraError::InvalidFormat(
-                "format override is not supported for uniprot datasets".to_string(),
-            ));
-        }
-        Some(DatasetSpecifier::Doi(_)) => {
-            return Err(KiraError::InvalidFormat(
-                "format override is not supported for doi datasets".to_string(),
-            ));
-        }
-        Some(DatasetSpecifier::Expression(_)) => {
-            return Err(KiraError::InvalidFormat(
-                "format override is not supported for expression datasets".to_string(),
-            ));
-        }
-        Some(DatasetSpecifier::Expression10x(_)) => {
-            return Err(KiraError::InvalidFormat(
-                "format override is not supported for expression10x datasets".to_string(),
-            ));
-        }
-        Some(DatasetSpecifier::Go) => {
-            return Err(KiraError::InvalidFormat(
-                "format override is not supported for go datasets".to_string(),
-            ));
-        }
-        Some(DatasetSpecifier::Kegg) => {
-            return Err(KiraError::InvalidFormat(
-                "format override is not supported for kegg datasets".to_string(),
-            ));
-        }
-        Some(
-            DatasetSpecifier::Reactome
-            | DatasetSpecifier::Genome(_)
-            | DatasetSpecifier::Alphafold(_)
-            | DatasetSpecifier::Ensembl(_)
-            | DatasetSpecifier::Pfam(_),
-        ) => {
-            return Err(KiraError::InvalidFormat(
-                "format override is not supported for this dataset type".to_string(),
-            ));
+        Some(other) => {
+            return Err(KiraError::InvalidFormat(format!(
+                "format override is not supported for {} datasets",
+                other.dataset_type()
+            )));
         }
         None => match format {
             FetchFormat::Cif => overrides.protein_format = Some(ProteinFormat::Cif),
@@ -1050,10 +937,11 @@ fn run_verify(store: Store) -> miette::Result<()> {
     let json = serde_json::to_string_pretty(&report).into_diagnostic()?;
     println!("{json}");
     if report.mismatched > 0 || report.missing > 0 {
-        return Err(miette::Report::msg(format!(
-            "verify failed: {} mismatched, {} missing",
+        return Err(KiraError::VerifyFailed(format!(
+            "{} mismatched, {} missing",
             report.mismatched, report.missing
-        )));
+        )))
+        .into_diagnostic();
     }
     Ok(())
 }
@@ -1089,33 +977,19 @@ fn run_xref(store: Store, args: XrefArgs) -> miette::Result<()> {
         .specifier
         .parse::<DatasetSpecifier>()
         .into_diagnostic()?;
-    let dataset_type = spec.dataset_type();
-    let id = match &spec {
-        DatasetSpecifier::Protein(id) => id.as_str().to_string(),
-        DatasetSpecifier::Genome(acc) => acc.as_str().to_string(),
-        DatasetSpecifier::Srr(id) => id.as_str().to_string(),
-        DatasetSpecifier::Uniprot(id) => id.as_str().to_string(),
-        DatasetSpecifier::Doi(id) => id.as_str().to_string(),
-        DatasetSpecifier::Expression(id) | DatasetSpecifier::Expression10x(id) => {
-            id.as_str().to_string()
-        }
-        DatasetSpecifier::Alphafold(id) => id.as_str().to_string(),
-        DatasetSpecifier::Ensembl(spec) => spec.as_canonical(),
-        DatasetSpecifier::Pfam(id) => id.as_str().to_string(),
-        DatasetSpecifier::Go => "go".to_string(),
-        DatasetSpecifier::Kegg => "kegg".to_string(),
-        DatasetSpecifier::Reactome => "reactome".to_string(),
-    };
     let index = kira_biodata_manager::index::Index::open(&store).into_diagnostic()?;
-    let refs = index.xrefs(dataset_type, &id).into_diagnostic()?;
+    let refs = index
+        .xrefs(spec.dataset_type(), &spec.id())
+        .into_diagnostic()?;
     let json = serde_json::to_string_pretty(&refs).into_diagnostic()?;
     println!("{json}");
     Ok(())
 }
 
 fn run_tree(store: Store, args: TreeArgs) -> miette::Result<()> {
+    let doi: kira_biodata_manager::domain::Doi = args.doi.parse().into_diagnostic()?;
     let index = kira_biodata_manager::index::Index::open(&store).into_diagnostic()?;
-    let node = index.doi_tree(&args.doi).into_diagnostic()?;
+    let node = index.doi_tree(doi.as_str()).into_diagnostic()?;
     let json = serde_json::to_string_pretty(&node).into_diagnostic()?;
     println!("{json}");
     Ok(())
@@ -1136,7 +1010,7 @@ fn run_region(args: RegionArgs) -> miette::Result<()> {
         std::path::Path::new(&args.output),
     )
     .into_diagnostic()?;
-    println!("{{\"bytes\": {bytes}}}");
+    println!("{{\"bases\": {bytes}}}");
     Ok(())
 }
 
@@ -1152,26 +1026,22 @@ fn run_convert(args: ConvertArgs) -> miette::Result<()> {
             std::path::Path::new(&args.output),
         )
         .into_diagnostic()?,
-        (a, b) if std::mem::discriminant(&a) == std::mem::discriminant(&b) => {
-            return Err(miette::Report::msg("from and to must differ"));
-        }
-        _ => return Err(miette::Report::msg("unsupported conversion")),
+        _ => return Err(miette::Report::msg("from and to must differ")),
     };
     println!("{{\"atoms\": {count}}}");
     Ok(())
 }
 
 fn run_export(store: Store, args: ExportArgs) -> miette::Result<()> {
+    use kira_biodata_manager::exports;
     let output = std::path::PathBuf::from(&args.output);
     let artifact = match args.target {
-        ExportTarget::Snakemake => kira_biodata_manager::exports::export_snakemake(&store, &output),
-        ExportTarget::Bibtex => {
-            kira_biodata_manager::exports::export_citations_bibtex(&store, &output)
-        }
-        ExportTarget::Ris => kira_biodata_manager::exports::export_citations_ris(&store, &output),
-        ExportTarget::Dockerfile => {
-            kira_biodata_manager::exports::export_dockerfile(&store, &output)
-        }
+        ExportTarget::Manifest => exports::export_manifest(&store, &output),
+        ExportTarget::Snakemake => exports::export_snakemake(&store, &output),
+        ExportTarget::Nextflow => exports::export_nextflow(&store, &output),
+        ExportTarget::Bibtex => exports::export_citations_bibtex(&store, &output),
+        ExportTarget::Ris => exports::export_citations_ris(&store, &output),
+        ExportTarget::Dockerfile => exports::export_dockerfile(&store, &output),
     }
     .into_diagnostic()?;
     let json = serde_json::to_string_pretty(&artifact).into_diagnostic()?;
@@ -1210,11 +1080,6 @@ fn run_settings(args: SettingsArgs) -> miette::Result<()> {
         }
         SettingsAction::RemoveMirror { from } => {
             settings.mirrors.remove(&from);
-            settings.save().into_diagnostic()?;
-            println!("{{\"ok\": true}}");
-        }
-        SettingsAction::SetCredential { key, value } => {
-            settings.credentials.insert(key, value);
             settings.save().into_diagnostic()?;
             println!("{{\"ok\": true}}");
         }

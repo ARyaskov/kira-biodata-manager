@@ -65,6 +65,24 @@ pub enum KiraError {
     #[error("knowledge base returned status {status}: {message}")]
     KnowledgeStatus { status: u16, message: String },
 
+    /// Generic HTTP failure for providers without a dedicated variant
+    /// (AlphaFold, Ensembl, ENA, InterPro/Pfam, E-utilities).
+    #[error("{provider} request failed: {message}")]
+    Provider { provider: String, message: String },
+
+    #[error("{provider} returned status {status}: {message}")]
+    ProviderStatus {
+        provider: String,
+        status: u16,
+        message: String,
+    },
+
+    #[error("download failed: {0}")]
+    Download(String),
+
+    #[error("integrity check failed: {0}")]
+    Integrity(String),
+
     #[error("dataset not found locally: {0}")]
     DatasetNotFound(String),
 
@@ -104,9 +122,46 @@ pub enum KiraError {
     #[error("invalid Ensembl species: {0}")]
     InvalidEnsemblSpecies(String),
 
+    #[error("invalid knowledge base specifier: {0}")]
+    InvalidKnowledgeSpecifier(String),
+
     #[error("verify failed: {0}")]
     VerifyFailed(String),
 
+    #[error("conversion not representable: {0}")]
+    Conversion(String),
+
     #[error("io error: {0}")]
     Io(String),
+
+    #[error("{0} dataset(s) failed to fetch (see items with action=error)")]
+    PartialFailure(usize),
+}
+
+impl KiraError {
+    /// Errors caused by remote services or missing external tools.
+    pub fn is_network_or_tool(&self) -> bool {
+        matches!(
+            self,
+            KiraError::NcbiHttp(_)
+                | KiraError::NcbiStatus { .. }
+                | KiraError::RcsbHttp(_)
+                | KiraError::RcsbStatus { .. }
+                | KiraError::UniprotHttp(_)
+                | KiraError::UniprotStatus { .. }
+                | KiraError::CrossrefHttp(_)
+                | KiraError::CrossrefStatus { .. }
+                | KiraError::GeoHttp(_)
+                | KiraError::GeoStatus { .. }
+                | KiraError::KnowledgeHttp(_)
+                | KiraError::KnowledgeStatus { .. }
+                | KiraError::Provider { .. }
+                | KiraError::ProviderStatus { .. }
+                | KiraError::Download(_)
+                | KiraError::Integrity(_)
+                | KiraError::MissingTool(_)
+                | KiraError::SrrConversion(_)
+                | KiraError::PartialFailure(_)
+        )
+    }
 }

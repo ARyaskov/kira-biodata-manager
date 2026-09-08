@@ -1,7 +1,7 @@
 [package]
 name = "kira-biodata-manager"
 description = "Reproducible bio-data manager with a project-local store and a shared global cache. kira-bm it's like npm/cargo/pip for bioinformatics."
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT"
@@ -42,16 +42,16 @@ thiserror = "2.0"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ratatui = "0.30"
-zip = "7.3.0-pre1"
+zip = "8"
 walkdir = "2.5"
 which = "8.0"
 percent-encoding = "2.3"
 url = "2.5"
 rayon = "1.10"
 sha2 = "0.10"
+md-5 = "0.11"
 hex = "0.4"
 rusqlite = { version = "0.32", features = ["bundled"] }
-indicatif = "0.18"
 fs2 = "0.4"
 toml = "0.9"
 

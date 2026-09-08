@@ -102,3 +102,48 @@ fn parse_expression_valid() {
     let acc: GeoSeriesAccession = "GSE102902".parse().unwrap();
     assert_eq!(acc.as_str(), "GSE102902");
 }
+
+#[test]
+fn parse_drr_id_valid() {
+    let id: SrrId = "drr000001".parse().unwrap();
+    assert_eq!(id.as_str(), "DRR000001");
+}
+
+#[test]
+fn parse_uniprot_isoform() {
+    let id: UniprotId = "p69905-2".parse().unwrap();
+    assert_eq!(id.as_str(), "P69905-2");
+    assert_eq!(id.base(), "P69905");
+    assert!(id.is_isoform());
+}
+
+#[test]
+fn parse_extended_pdb_id() {
+    let id: ProteinId = "PDB_00001LYZ".parse().unwrap();
+    assert_eq!(id.as_str(), "pdb_00001lyz");
+    assert!(id.is_extended());
+    assert!("0ABC".parse::<ProteinId>().is_err());
+}
+
+#[test]
+fn parse_doi_normalizes_prefix_and_case() {
+    let doi: Doi = "https://doi.org/10.1038/S41586-020-2649-2".parse().unwrap();
+    assert_eq!(doi.as_str(), "10.1038/s41586-020-2649-2");
+    let doi: Doi = "doi:10.1101/2020.01.01.123456".parse().unwrap();
+    assert_eq!(doi.as_str(), "10.1101/2020.01.01.123456");
+}
+
+#[test]
+fn parse_go_release_specifier() {
+    let go: DatasetSpecifier = "go@2024-01-17".parse().unwrap();
+    assert_eq!(go, DatasetSpecifier::Go(Some("2024-01-17".to_string())));
+    assert_eq!(go.id(), "go@2024-01-17");
+    assert!("go@yesterday".parse::<DatasetSpecifier>().is_err());
+}
+
+#[test]
+fn genome_accession_requires_nine_digits() {
+    assert!("GCF_12.1".parse::<GenomeAccession>().is_err());
+    let acc: GenomeAccession = "gcf_000005845.2".parse().unwrap();
+    assert_eq!(acc.version(), Some(2));
+}

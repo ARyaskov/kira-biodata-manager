@@ -18,11 +18,12 @@ fn lockfile_roundtrip() {
         size_bytes: Some(1234),
         recorded_at: "2024-01-01T00:00:00Z".to_string(),
         source_urls: Vec::new(),
+        options: None,
     });
     lock.save(&path).unwrap();
 
     let loaded = Lockfile::load(&path).unwrap();
     assert_eq!(loaded.entries.len(), 1);
-    let entry = &loaded.entries["protein:1LYZ"];
+    let entry = &loaded.entries["protein:1LYZ:cif"];
     assert_eq!(entry.digest, "deadbeef");
 }

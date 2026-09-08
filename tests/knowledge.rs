@@ -96,10 +96,11 @@ impl UniprotClient for DummyUniprot {
 }
 
 impl GeoClient for DummyGeo {
-    fn fetch_soft_text(
+    fn fetch_soft(
         &self,
         _accession: &kira_biodata_manager::domain::GeoSeriesAccession,
-    ) -> Result<String, KiraError> {
+        _destination: &Path,
+    ) -> Result<(), KiraError> {
         Err(KiraError::GeoHttp("not used".to_string()))
     }
 
@@ -109,8 +110,9 @@ impl GeoClient for DummyGeo {
 }
 
 impl KnowledgeClient for DummyKnowledge {
-    fn download_go(&self, destination: &Path) -> Result<Vec<u8>, KiraError> {
-        let payload = b"format-version: 1.2\ndata-version: 2025-01-01\n";
+    fn download_go(&self, release: Option<&str>, destination: &Path) -> Result<Vec<u8>, KiraError> {
+        assert!(release.is_none() || release == Some("2025-01-01"));
+        let payload = b"format-version: 1.2\ndata-version: releases/2025-01-01\n";
         if let Some(parent) = destination.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|err| KiraError::Filesystem(err.to_string()))?;
@@ -153,14 +155,10 @@ fn go_fetch_reuses_cache() {
         DummyGeo,
         DummyKnowledge,
     );
-    let options = FetchOptions {
-        force: false,
-        no_cache: false,
-        dry_run: false,
-    };
+    let options = FetchOptions::default();
     let result = app
         .fetch(
-            Some(DatasetSpecifier::Go),
+            Some(DatasetSpecifier::Go(None)),
             None,
             FetchOverrides::default(),
             options.clone(),
@@ -168,10 +166,30 @@ fn go_fetch_reuses_cache() {
         )
         .unwrap();
     assert_eq!(result.items[0].action, "download");
+    assert_eq!(result.items[0].release.as_deref(), Some("2025-01-01"));
+    let project_dir = app.store().project_kb_dir("go");
+    assert!(project_dir.join("go-basic.obo").as_std_path().exists());
+    assert!(project_dir.join("metadata.json").as_std_path().exists());
+    let cache_dir = app.store().cache_kb_dir("go");
+    assert!(cache_dir.join("go-basic.obo").as_std_path().exists());
 
+    // second run: nothing to do
     let result = app
         .fetch(
-            Some(DatasetSpecifier::Go),
+            Some(DatasetSpecifier::Go(None)),
+            None,
+            FetchOverrides::default(),
+            options.clone(),
+            &NoopSink,
+        )
+        .unwrap();
+    assert_eq!(result.items[0].action, "project");
+
+    // after clearing the project the cache is reused without a download
+    app.clear(&NoopSink).unwrap();
+    let result = app
+        .fetch(
+            Some(DatasetSpecifier::Go(None)),
             None,
             FetchOverrides::default(),
             options,
@@ -179,4 +197,26 @@ fn go_fetch_reuses_cache() {
         )
         .unwrap();
     assert_eq!(result.items[0].action, "cache");
+    assert!(project_dir.join("go-basic.obo").as_std_path().exists());
+
+    // lockfile records the dataset with a relative path
+    let lock_path = kira_biodata_manager::lock::Lockfile::project_path(app.store().project_root());
+    let lock = kira_biodata_manager::lock::Lockfile::load(&lock_path).unwrap();
+    let entry = lock.get("go", "go", None).expect("go lock entry");
+    assert!(!std::path::Path::new(&entry.resolved_path).is_absolute());
+    assert_eq!(entry.resolved_path, "project/knowledge/go");
+}
+
+#[test]
+fn knowledge_header_parsers() {
+    use kira_biodata_manager::knowledge::{parse_go_header, parse_kegg_release};
+    let (version, date) = parse_go_header(
+        b"format-version: 1.2\ndata-version: releases/2024-01-17\ndate: 17:01:2024 10:00\n",
+    );
+    assert_eq!(version.as_deref(), Some("2024-01-17"));
+    assert_eq!(date.as_deref(), Some("17:01:2024 10:00"));
+    assert_eq!(
+        parse_kegg_release("kegg             Release 111.0+/09-08, Sep 26\n").as_deref(),
+        Some("111.0+/09-08")
+    );
 }

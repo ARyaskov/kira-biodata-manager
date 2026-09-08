@@ -1,4 +1,4 @@
-use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 use std::time::Duration;
 
@@ -7,7 +7,7 @@ use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
 
 use crate::domain::{GenomeAccession, ProteinFormat, ProteinId};
 use crate::error::KiraError;
-use crate::utils::{append_query_multi, send_with_retries};
+use crate::utils::{DownloadOptions, append_query_multi, download_file};
 
 #[derive(Debug, Clone, Copy)]
 pub struct DownloadInfo {
@@ -35,6 +35,14 @@ pub struct NcbiHttpClient {
     base_url: String,
 }
 
+/// `NCBI_API_KEY` when set and non-empty.
+pub fn ncbi_api_key() -> Option<String> {
+    std::env::var("NCBI_API_KEY")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
 impl NcbiHttpClient {
     pub fn new() -> Result<Self, KiraError> {
         let mut headers = HeaderMap::new();
@@ -60,20 +68,18 @@ impl NcbiHttpClient {
                 .map_err(|err| KiraError::Filesystem(err.to_string()))?,
         );
 
-        if let Ok(api_key) = std::env::var("NCBI_API_KEY") {
-            let trimmed = api_key.trim();
-            if !trimmed.is_empty() {
-                headers.insert(
-                    "api-key",
-                    HeaderValue::from_str(trimmed)
-                        .map_err(|err| KiraError::Filesystem(err.to_string()))?,
-                );
-            }
+        if let Some(api_key) = ncbi_api_key() {
+            headers.insert(
+                "api-key",
+                HeaderValue::from_str(&api_key)
+                    .map_err(|err| KiraError::Filesystem(err.to_string()))?,
+            );
         }
 
         let client = Client::builder()
             .default_headers(headers)
-            .timeout(Duration::from_secs(60))
+            .connect_timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(120))
             .build()
             .map_err(|err| KiraError::NcbiHttp(err.to_string()))?;
 
@@ -82,31 +88,14 @@ impl NcbiHttpClient {
             base_url: "https://api.ncbi.nlm.nih.gov/datasets/v2".to_string(),
         })
     }
+}
 
-    fn stream_to_file(
-        mut response: reqwest::blocking::Response,
-        destination: &Path,
-    ) -> Result<DownloadInfo, KiraError> {
-        if !response.status().is_success() {
-            let status = response.status().as_u16();
-            let message = response
-                .text()
-                .unwrap_or_else(|_| "NCBI request failed".to_string());
-            return Err(KiraError::NcbiStatus { status, message });
-        }
-        let is_zip = response
-            .headers()
-            .get(reqwest::header::CONTENT_TYPE)
-            .and_then(|value| value.to_str().ok())
-            .map(|value| value.contains("zip"))
-            .unwrap_or(false);
-
-        let mut file =
-            File::create(destination).map_err(|err| KiraError::Filesystem(err.to_string()))?;
-        std::io::copy(&mut response, &mut file)
-            .map_err(|err| KiraError::Filesystem(err.to_string()))?;
-        Ok(DownloadInfo { is_zip })
-    }
+fn looks_like_zip(path: &Path) -> bool {
+    let mut magic = [0u8; 4];
+    std::fs::File::open(path)
+        .and_then(|mut f| f.read_exact(&mut magic))
+        .map(|_| magic == [0x50, 0x4B, 0x03, 0x04])
+        .unwrap_or(false)
 }
 
 impl NcbiClient for NcbiHttpClient {
@@ -134,8 +123,15 @@ impl NcbiClient for NcbiHttpClient {
             accession.as_str()
         );
         let url = append_query_multi(&url, "include_annotation_type", &include_params);
-        let response = send_with_retries(|| self.client.get(&url), KiraError::NcbiHttp)?;
-        Self::stream_to_file(response, destination)
+        download_file(&self.client, &url, destination, &DownloadOptions::default()).map_err(
+            |err| match err {
+                KiraError::Download(msg) => KiraError::NcbiHttp(msg),
+                other => other,
+            },
+        )?;
+        Ok(DownloadInfo {
+            is_zip: looks_like_zip(destination),
+        })
     }
 }
 

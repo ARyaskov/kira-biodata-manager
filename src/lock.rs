@@ -3,6 +3,7 @@ use std::path::Path;
 
 use camino::Utf8Path;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::error::KiraError;
 use crate::store::Store;
@@ -35,17 +36,22 @@ pub struct LockEntry {
     pub source: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub format: Option<String>,
+    /// Upstream release/version when the provider exposes one.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub release: Option<String>,
     pub kind: LockKind,
     pub algorithm: String,
     pub digest: String,
+    /// Relative to the project directory (the one containing `.kira-bm/`),
+    /// with `/` separators.
     pub resolved_path: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub size_bytes: Option<u64>,
     pub recorded_at: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_urls: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,8 +62,12 @@ pub enum LockKind {
 }
 
 impl Lockfile {
-    pub fn key(dataset_type: &str, id: &str) -> String {
-        format!("{dataset_type}:{id}")
+    /// Lock key: `type:id`, or `type:id:format` for multi-format datasets.
+    pub fn key(dataset_type: &str, id: &str, format: Option<&str>) -> String {
+        match format {
+            Some(fmt) => format!("{dataset_type}:{id}:{fmt}"),
+            None => format!("{dataset_type}:{id}"),
+        }
     }
 
     pub fn load(path: &Path) -> Result<Self, KiraError> {
@@ -78,20 +88,50 @@ impl Lockfile {
     }
 
     pub fn upsert(&mut self, entry: LockEntry) {
-        let key = Self::key(&entry.dataset_type, &entry.id);
+        let key = Self::key(&entry.dataset_type, &entry.id, entry.format.as_deref());
         self.entries.insert(key, entry);
     }
 
+    pub fn get(&self, dataset_type: &str, id: &str, format: Option<&str>) -> Option<&LockEntry> {
+        self.entries.get(&Self::key(dataset_type, id, format))
+    }
+
+    /// Removes every entry of a dataset regardless of format.
     pub fn remove(&mut self, dataset_type: &str, id: &str) {
-        self.entries.remove(&Self::key(dataset_type, id));
+        let exact = Self::key(dataset_type, id, None);
+        let prefix = format!("{exact}:");
+        self.entries
+            .retain(|k, _| k != &exact && !k.starts_with(&prefix));
     }
 
     pub fn project_path(project_root: &Utf8Path) -> std::path::PathBuf {
+        Self::project_dir(project_root).join(LOCKFILE_NAME)
+    }
+
+    /// Directory the lock paths are relative to.
+    pub fn project_dir(project_root: &Utf8Path) -> std::path::PathBuf {
         project_root
             .as_std_path()
             .parent()
             .unwrap_or_else(|| std::path::Path::new("."))
-            .join(LOCKFILE_NAME)
+            .to_path_buf()
+    }
+
+    /// Absolute location of an entry.
+    pub fn resolve_entry_path(project_root: &Utf8Path, entry: &LockEntry) -> std::path::PathBuf {
+        let stored = Path::new(&entry.resolved_path);
+        if stored.is_absolute() {
+            return stored.to_path_buf();
+        }
+        let mut out = Self::project_dir(project_root);
+        for part in entry
+            .resolved_path
+            .split('/')
+            .filter(|p| !p.is_empty() && *p != ".")
+        {
+            out.push(part);
+        }
+        out
     }
 }
 

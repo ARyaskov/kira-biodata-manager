@@ -1,6 +1,7 @@
 use std::fmt::Write as _;
 use std::path::Path;
 
+use camino::Utf8Path;
 use serde::Serialize;
 
 use crate::error::KiraError;
@@ -12,8 +13,70 @@ pub struct ExportArtifact {
     pub bytes_written: usize,
 }
 
-pub fn export_snakemake(store: &Store, output: &Path) -> Result<ExportArtifact, KiraError> {
+/// One dataset as seen by workflow engines: paths are relative to the
+/// project directory so exports can be committed and used on other machines.
+#[derive(Debug, Clone, Serialize)]
+pub struct ManifestEntry {
+    pub key: String,
+    pub dataset_type: String,
+    pub id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+    pub source: String,
+    pub path: String,
+    pub kind: &'static str,
+    pub downloaded_at: String,
+}
+
+fn manifest_entries(store: &Store) -> Result<Vec<ManifestEntry>, KiraError> {
     let metadata = Store::list_metadata(store.project_root())?;
+    let project_dir = store.project_dir();
+    Ok(metadata
+        .iter()
+        .map(|meta| {
+            let abs = Utf8Path::new(&meta.resolved_path);
+            let path = Store::relativize(project_dir, abs);
+            ManifestEntry {
+                key: dataset_key(meta),
+                dataset_type: meta.dataset_type.clone(),
+                id: meta.id.clone(),
+                format: meta.format.clone(),
+                source: meta.source.clone(),
+                kind: if abs.is_dir() { "directory" } else { "file" },
+                path,
+                downloaded_at: meta.downloaded_at.clone(),
+            }
+        })
+        .collect())
+}
+
+fn dataset_key(meta: &Metadata) -> String {
+    match &meta.format {
+        Some(fmt) => format!("{}:{}:{}", meta.dataset_type, meta.id, fmt),
+        None => format!("{}:{}", meta.dataset_type, meta.id),
+    }
+}
+
+/// Python/Snakemake string literal (JSON escaping is a subset of Python's).
+fn py_str(value: &str) -> String {
+    serde_json::to_string(value).unwrap_or_else(|_| format!("{value:?}"))
+}
+
+/// `kira-bm.manifest.json`: machine-readable list of datasets for any engine.
+pub fn export_manifest(store: &Store, output: &Path) -> Result<ExportArtifact, KiraError> {
+    let entries = manifest_entries(store)?;
+    let payload = serde_json::json!({
+        "generator": format!("kira-bm/{}", env!("CARGO_PKG_VERSION")),
+        "project_dir": ".",
+        "datasets": entries,
+    });
+    let text = serde_json::to_string_pretty(&payload)
+        .map_err(|err| KiraError::Filesystem(err.to_string()))?;
+    write_text(output, &text)
+}
+
+pub fn export_snakemake(store: &Store, output: &Path) -> Result<ExportArtifact, KiraError> {
+    let entries = manifest_entries(store)?;
     let mut snakefile = String::new();
     writeln!(
         snakefile,
@@ -21,30 +84,121 @@ pub fn export_snakemake(store: &Store, output: &Path) -> Result<ExportArtifact, 
         env!("CARGO_PKG_VERSION")
     )
     .ok();
+    writeln!(
+        snakefile,
+        "# Paths are relative to the project directory (workdir)."
+    )
+    .ok();
     writeln!(snakefile).ok();
-    writeln!(snakefile, "DATASETS = {{").ok();
-    for meta in &metadata {
-        let key = format!("{}:{}", meta.dataset_type, meta.id);
-        let path = meta.resolved_path.replace('\\', "/");
-        writeln!(snakefile, "    {key:?}: {path:?},").ok();
+    writeln!(snakefile, "KIRA_DATASETS = {{").ok();
+    for entry in &entries {
+        writeln!(
+            snakefile,
+            "    {}: {},",
+            py_str(&entry.key),
+            py_str(&entry.path)
+        )
+        .ok();
     }
     writeln!(snakefile, "}}").ok();
     writeln!(snakefile).ok();
+    writeln!(snakefile).ok();
+    writeln!(snakefile, "def kira_dataset(key):").ok();
+    writeln!(
+        snakefile,
+        "    \"\"\"Path of a kira-bm dataset, e.g. kira_dataset('protein:1LYZ:cif').\"\"\""
+    )
+    .ok();
+    writeln!(snakefile, "    return KIRA_DATASETS[key]").ok();
+    writeln!(snakefile).ok();
+    writeln!(snakefile).ok();
     writeln!(snakefile, "rule kira_bm_inputs:").ok();
     writeln!(snakefile, "    input:").ok();
-    let mut inputs = Vec::new();
-    for meta in &metadata {
-        inputs.push(format!(
-            "        DATASETS[{:?}]",
-            format!("{}:{}", meta.dataset_type, meta.id)
-        ));
-    }
+    let inputs: Vec<String> = entries
+        .iter()
+        .map(|e| {
+            if e.kind == "directory" {
+                format!("        directory(KIRA_DATASETS[{}])", py_str(&e.key))
+            } else {
+                format!("        KIRA_DATASETS[{}]", py_str(&e.key))
+            }
+        })
+        .collect();
     writeln!(snakefile, "{}", inputs.join(",\n")).ok();
-    writeln!(snakefile).ok();
     writeln!(snakefile, "    shell:").ok();
     writeln!(snakefile, "        \"echo 'all kira-bm inputs ready'\"").ok();
 
     write_text(output, &snakefile)
+}
+
+/// Nextflow samplesheet (CSV) with one row per dataset. Sequencing runs get
+/// `fastq_1`/`fastq_2` columns in the nf-core convention.
+pub fn export_nextflow(store: &Store, output: &Path) -> Result<ExportArtifact, KiraError> {
+    let entries = manifest_entries(store)?;
+    let mut out = String::new();
+    writeln!(
+        out,
+        "sample,dataset_type,source,format,path,fastq_1,fastq_2"
+    )
+    .ok();
+    for e in &entries {
+        let (fq1, fq2) = if e.dataset_type == "srr" {
+            let dir = Utf8Path::new(&e.path);
+            let root = store.project_dir().join(dir);
+            let pick = |name: &str| -> String {
+                let candidate = root.join(name);
+                if candidate.as_std_path().exists() {
+                    dir.join(name).as_str().replace('\\', "/")
+                } else {
+                    String::new()
+                }
+            };
+            let single = [
+                "reads.fastq.gz",
+                "reads.fasta.gz",
+                "reads.fastq",
+                "reads.fasta",
+            ]
+            .iter()
+            .map(|n| pick(n))
+            .find(|p| !p.is_empty())
+            .unwrap_or_default();
+            let r1 = ["reads_1.fastq.gz", "reads_1.fasta.gz", "reads_1.fastq"]
+                .iter()
+                .map(|n| pick(n))
+                .find(|p| !p.is_empty())
+                .unwrap_or(single);
+            let r2 = ["reads_2.fastq.gz", "reads_2.fasta.gz", "reads_2.fastq"]
+                .iter()
+                .map(|n| pick(n))
+                .find(|p| !p.is_empty())
+                .unwrap_or_default();
+            (r1, r2)
+        } else {
+            (String::new(), String::new())
+        };
+        writeln!(
+            out,
+            "{},{},{},{},{},{},{}",
+            csv(&e.id),
+            csv(&e.dataset_type),
+            csv(&e.source),
+            csv(e.format.as_deref().unwrap_or("")),
+            csv(&e.path),
+            csv(&fq1),
+            csv(&fq2)
+        )
+        .ok();
+    }
+    write_text(output, &out)
+}
+
+fn csv(value: &str) -> String {
+    if value.contains([',', '"', '\n']) {
+        format!("\"{}\"", value.replace('"', "\"\""))
+    } else {
+        value.to_string()
+    }
 }
 
 pub fn export_citations_bibtex(store: &Store, output: &Path) -> Result<ExportArtifact, KiraError> {
@@ -93,7 +247,7 @@ pub fn export_dockerfile(store: &Store, output: &Path) -> Result<ExportArtifact,
     writeln!(out).ok();
     writeln!(out, "# Resolved datasets ({}):", metadata.len()).ok();
     for m in &metadata {
-        writeln!(out, "#   - {}:{}", m.dataset_type, m.id).ok();
+        writeln!(out, "#   - {}", dataset_key(m)).ok();
     }
     write_text(output, &out)
 }
@@ -102,7 +256,8 @@ fn build_bibtex_entry(meta: &Metadata) -> Option<String> {
     let key = format!("{}_{}", meta.dataset_type, sanitize_key(&meta.id));
     let (title, howpub, year) = title_for(meta);
     Some(format!(
-        "@misc{{{key},\n  title = {{{title}}},\n  howpublished = {{{howpub}}},\n  year = {{{year}}},\n  note = {{accessed via kira-bm/{}}}}}",
+        "@misc{{{key},\n  title = {{{title}}},\n  howpublished = {{{howpub}}},\n  year = {{{year}}},\n  note = {{accessed {} via kira-bm/{}}}}}",
+        meta.downloaded_at,
         env!("CARGO_PKG_VERSION")
     ))
 }
@@ -146,6 +301,7 @@ fn title_for(meta: &Metadata) -> (String, String, String) {
         "alphafold" => "AlphaFold DB \\url{https://alphafold.ebi.ac.uk/}",
         "uniprot" => "UniProt \\url{https://www.uniprot.org/}",
         "ncbi" => "NCBI \\url{https://www.ncbi.nlm.nih.gov/}",
+        "ena" => "European Nucleotide Archive \\url{https://www.ebi.ac.uk/ena/}",
         "geo" => "NCBI GEO \\url{https://www.ncbi.nlm.nih.gov/geo/}",
         "go" => "Gene Ontology Consortium \\url{http://geneontology.org/}",
         "kegg" => "KEGG \\url{https://www.kegg.jp/}",

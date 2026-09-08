@@ -20,6 +20,7 @@ fn build_store_with_metadata() -> (tempfile::TempDir, Store) {
         resolved_path: store
             .project_uniprot_dir(&"P69905".parse().unwrap())
             .to_string(),
+        options: None,
     };
     Store::write_metadata(&store.project_metadata_path("uniprot", "P69905"), &meta).unwrap();
     let uniprot_dir = store.project_uniprot_dir(&"P69905".parse().unwrap());

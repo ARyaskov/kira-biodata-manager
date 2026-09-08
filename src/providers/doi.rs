@@ -11,7 +11,13 @@ use serde_json::Value;
 
 use crate::domain::{DatasetSpecifier, Doi};
 use crate::error::KiraError;
-use crate::utils::{build_query_url, encode_component};
+use crate::ncbi::ncbi_api_key;
+use crate::utils::{build_query_url, encode_component, provider_status_error, send_with_retries};
+
+const EUTILS_PROVIDER: &str = "NCBI E-utilities";
+/// E-utilities accept a few hundred ids per POST comfortably.
+const EUTILS_BATCH: usize = 200;
+const PDB_CONTEXT_WINDOW: usize = 48;
 
 const CROSSREF_BASE: &str = "https://api.crossref.org";
 const EUTILS_BASE: &str = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils";
@@ -34,6 +40,12 @@ static RE_GCA: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bGCA_\d+\.\d+\b"
 static RE_GCF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bGCF_\d+\.\d+\b").unwrap());
 static RE_PDB: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)\b(?:PDB[: ]?)?([1-9][A-Z0-9]{3})\b").unwrap());
+/// Letter suffixes of 4-character tokens that are units/quantities, not PDB ids.
+const PDB_FALSE_POSITIVE_SUFFIXES: &[&str] = &[
+    "MM", "NM", "UM", "PM", "MG", "UG", "NG", "KG", "ML", "UL", "NL", "PL", "FL", "KB", "MB", "GB",
+    "BP", "NT", "AA", "HR", "HRS", "MIN", "SEC", "KD", "KDA", "RPM", "TH", "ST", "ND", "RD", "MER",
+    "CM", "PX", "MA", "MV", "KV", "GY", "MHZ", "KHZ", "MS", "US", "NS", "PS",
+];
 static RE_UNIPROT: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\b(?:[OPQ][0-9][A-Z0-9]{3}[0-9]|[A-NR-Z][0-9](?:[A-Z][A-Z0-9]{2}[0-9]){1,2})\b")
         .unwrap()
@@ -84,14 +96,14 @@ impl RateLimiter {
 impl DoiResolver {
     pub fn new() -> Result<Self, KiraError> {
         let client = Client::builder()
-            .timeout(Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(120))
             .user_agent(format!("kira-bm/{}", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|err| KiraError::CrossrefHttp(err.to_string()))?;
-        let interval = if std::env::var("NCBI_API_KEY")
-            .map(|v| !v.trim().is_empty())
-            .unwrap_or(false)
-        {
+        // NCBI allows 3 req/s anonymously and 10 req/s with an API key
+        // (the key is sent with every E-utilities call, see `eutils_post`).
+        let interval = if ncbi_api_key().is_some() {
             Duration::from_millis(110)
         } else {
             Duration::from_millis(350)
@@ -439,24 +451,32 @@ impl DoiResolver {
         Ok(payload.message)
     }
 
+    /// GET `url`; 2xx -> exists, 404 -> missing, anything else is an error
+    /// (never silently reported as "not found").
+    fn exists_at(&self, provider: &str, url: &str) -> Result<bool, KiraError> {
+        let response = send_with_retries(
+            || self.client.get(url),
+            |m| KiraError::Provider {
+                provider: provider.to_string(),
+                message: m,
+            },
+        )?;
+        let status = response.status();
+        if status.is_success() {
+            return Ok(true);
+        }
+        if status.as_u16() == 404 {
+            return Ok(false);
+        }
+        Err(provider_status_error(provider, response))
+    }
+
     fn validate_pdb(&self, id: &str) -> Result<bool, KiraError> {
-        let url = format!("{}/{}", RCSB_BASE, id);
-        let response = self
-            .client
-            .get(&url)
-            .send()
-            .map_err(|err| KiraError::CrossrefHttp(err.to_string()))?;
-        Ok(response.status().is_success())
+        self.exists_at("RCSB", &format!("{}/{}", RCSB_BASE, id))
     }
 
     fn validate_uniprot(&self, id: &str) -> Result<bool, KiraError> {
-        let url = format!("{}/{}.json", UNIPROT_BASE, id);
-        let response = self
-            .client
-            .get(&url)
-            .send()
-            .map_err(|err| KiraError::CrossrefHttp(err.to_string()))?;
-        Ok(response.status().is_success())
+        self.exists_at("UniProt", &format!("{}/{}.json", UNIPROT_BASE, id))
     }
 
     fn validate_assembly(&self, acc: &str) -> Result<bool, KiraError> {
@@ -464,12 +484,11 @@ impl DoiResolver {
             "{}/genome/accession/{}/dataset_report",
             NCBI_DATASETS_BASE, acc
         );
-        let response = self
-            .client
-            .get(&url)
-            .send()
-            .map_err(|err| KiraError::CrossrefHttp(err.to_string()))?;
-        Ok(response.status().is_success())
+        let request_url = match ncbi_api_key() {
+            Some(key) => build_query_url(&url, &[("api_key", key.as_str())]),
+            None => url,
+        };
+        self.exists_at("NCBI Datasets", &request_url)
     }
 
     fn validate_sra_run(&self, acc: &str) -> Result<bool, KiraError> {
@@ -482,21 +501,20 @@ impl DoiResolver {
         Ok(!ids.is_empty())
     }
 
+    /// GSE -> runs. The batched `gds -> sra` elink covers most series in a
+    /// handful of requests; the per-sample walk is only a fallback.
     fn hydrate_geo_series(&self, gse: &str) -> Result<HydratedGeo, KiraError> {
         let text = self.fetch_geo_text(gse)?;
         let gsm: Vec<String> = collect_unique(RE_GSM.find_iter(&text).map(|m| m.as_str()));
         let mut runs = BTreeSet::new();
-        for sample in &gsm {
-            for run in self.hydrate_geo_sample(sample)? {
-                runs.insert(run);
-            }
+        if let Ok(runs_from_links) = self.sra_runs_from_gds(gse) {
+            runs.extend(runs_from_links);
         }
-
-        if runs.is_empty()
-            && let Ok(runs_from_links) = self.sra_runs_from_gds(gse)
-        {
-            for run in runs_from_links {
-                runs.insert(run);
+        if runs.is_empty() {
+            for sample in &gsm {
+                for run in self.hydrate_geo_sample(sample)? {
+                    runs.insert(run);
+                }
             }
         }
 
@@ -556,29 +574,29 @@ impl DoiResolver {
     }
 
     fn hydrate_ena_project(&self, acc: &str) -> Result<HydratedEnaProject, KiraError> {
-        self.rate_limiter.wait();
-        let response = self
-            .client
-            .get(build_query_url(
-                &format!("{ENA_PORTAL_BASE}/filereport"),
-                &[
-                    ("accession", acc),
-                    ("result", "read_run"),
-                    ("fields", "run_accession"),
-                    ("format", "tsv"),
-                ],
-            ))
-            .send()
-            .map_err(|err| KiraError::CrossrefHttp(err.to_string()))?;
+        let url = build_query_url(
+            &format!("{ENA_PORTAL_BASE}/filereport"),
+            &[
+                ("accession", acc),
+                ("result", "read_run"),
+                ("fields", "run_accession"),
+                ("format", "tsv"),
+            ],
+        );
+        let response = send_with_retries(
+            || self.client.get(&url),
+            |m| KiraError::Provider {
+                provider: "ENA".to_string(),
+                message: m,
+            },
+        )?;
         if !response.status().is_success() {
-            return Err(KiraError::CrossrefHttp(format!(
-                "ENA portal returned status {}",
-                response.status().as_u16()
-            )));
+            return Err(provider_status_error("ENA", response));
         }
-        let text = response
-            .text()
-            .map_err(|err| KiraError::CrossrefHttp(err.to_string()))?;
+        let text = response.text().map_err(|err| KiraError::Provider {
+            provider: "ENA".to_string(),
+            message: err.to_string(),
+        })?;
         let mut runs = Vec::new();
         for line in text.lines().skip(1) {
             let trimmed = line.trim();
@@ -596,47 +614,81 @@ impl DoiResolver {
     }
 
     fn fetch_geo_text(&self, acc: &str) -> Result<String, KiraError> {
+        let url = build_query_url(
+            GEO_TEXT_BASE,
+            &[
+                ("acc", acc),
+                ("targ", "self"),
+                ("form", "text"),
+                ("view", "quick"),
+            ],
+        );
         self.rate_limiter.wait();
-        let response = self
-            .client
-            .get(build_query_url(
-                GEO_TEXT_BASE,
-                &[
-                    ("acc", acc),
-                    ("targ", "self"),
-                    ("form", "text"),
-                    ("view", "quick"),
-                ],
-            ))
-            .send()
-            .map_err(|err| KiraError::CrossrefHttp(err.to_string()))?;
+        let response = send_with_retries(|| self.client.get(&url), KiraError::GeoHttp)?;
         if !response.status().is_success() {
-            return Err(KiraError::CrossrefHttp(format!(
-                "GEO returned status {}",
-                response.status().as_u16()
-            )));
+            let status = response.status().as_u16();
+            let message = response
+                .text()
+                .unwrap_or_else(|_| "GEO request failed".to_string());
+            return Err(KiraError::GeoStatus { status, message });
         }
         response
             .text()
-            .map_err(|err| KiraError::CrossrefHttp(err.to_string()))
+            .map_err(|err| KiraError::GeoHttp(err.to_string()))
+    }
+
+    /// POSTs to an E-utilities endpoint with `tool`, `email` (`NCBI_EMAIL`)
+    /// and `api_key` (`NCBI_API_KEY`) added, honouring the shared rate limit.
+    /// Non-2xx responses are errors, never an empty result.
+    fn eutils_post(&self, endpoint: &str, params: &[(&str, &str)]) -> Result<Value, KiraError> {
+        let mut form: Vec<(String, String)> = params
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        form.push(("tool".to_string(), "kira-bm".to_string()));
+        form.push(("retmode".to_string(), "json".to_string()));
+        if let Ok(email) = std::env::var("NCBI_EMAIL")
+            && !email.trim().is_empty()
+        {
+            form.push(("email".to_string(), email.trim().to_string()));
+        }
+        if let Some(key) = ncbi_api_key() {
+            form.push(("api_key".to_string(), key));
+        }
+        let url = format!("{EUTILS_BASE}/{endpoint}");
+        let body = url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(form.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+            .finish();
+        self.rate_limiter.wait();
+        let response = send_with_retries(
+            || {
+                self.client
+                    .post(&url)
+                    .header(
+                        reqwest::header::CONTENT_TYPE,
+                        "application/x-www-form-urlencoded",
+                    )
+                    .body(body.clone())
+            },
+            |m| KiraError::Provider {
+                provider: EUTILS_PROVIDER.to_string(),
+                message: m,
+            },
+        )?;
+        if !response.status().is_success() {
+            return Err(provider_status_error(EUTILS_PROVIDER, response));
+        }
+        response.json().map_err(|err| KiraError::Provider {
+            provider: EUTILS_PROVIDER.to_string(),
+            message: err.to_string(),
+        })
     }
 
     fn esearch_ids(&self, db: &str, term: &str) -> Result<Vec<String>, KiraError> {
-        self.rate_limiter.wait();
-        let response = self
-            .client
-            .get(build_query_url(
-                &format!("{EUTILS_BASE}/esearch.fcgi"),
-                &[("db", db), ("term", term), ("retmode", "json")],
-            ))
-            .send()
-            .map_err(|err| KiraError::CrossrefHttp(err.to_string()))?;
-        if !response.status().is_success() {
-            return Ok(Vec::new());
-        }
-        let payload: Value = response
-            .json()
-            .map_err(|err| KiraError::CrossrefHttp(err.to_string()))?;
+        let payload = self.eutils_post(
+            "esearch.fcgi",
+            &[("db", db), ("term", term), ("retmax", "10000")],
+        )?;
         Ok(payload
             .pointer("/esearchresult/idlist")
             .and_then(|v| v.as_array())
@@ -649,47 +701,14 @@ impl DoiResolver {
     }
 
     fn elink_ids(&self, dbfrom: &str, db: &str, ids: &[String]) -> Result<Vec<String>, KiraError> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let id_list = ids.join(",");
-        self.rate_limiter.wait();
-        let response = self
-            .client
-            .get(build_query_url(
-                &format!("{EUTILS_BASE}/elink.fcgi"),
-                &[
-                    ("dbfrom", dbfrom),
-                    ("db", db),
-                    ("id", id_list.as_str()),
-                    ("retmode", "json"),
-                ],
-            ))
-            .send()
-            .map_err(|err| KiraError::CrossrefHttp(err.to_string()))?;
-        if !response.status().is_success() {
-            return Ok(Vec::new());
-        }
-        let payload: Value = response
-            .json()
-            .map_err(|err| KiraError::CrossrefHttp(err.to_string()))?;
         let mut output = Vec::new();
-        if let Some(linksets) = payload["linksets"].as_array() {
-            for linkset in linksets {
-                if let Some(dbs) = linkset["linksetdbs"].as_array() {
-                    for db in dbs {
-                        if let Some(links) = db["links"].as_array() {
-                            for link in links {
-                                if let Some(value) = link.as_str() {
-                                    output.push(value.to_string());
-                                } else if let Some(num) = link.as_u64() {
-                                    output.push(num.to_string());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        for chunk in ids.chunks(EUTILS_BATCH) {
+            let id_list = chunk.join(",");
+            let payload = self.eutils_post(
+                "elink.fcgi",
+                &[("dbfrom", dbfrom), ("db", db), ("id", id_list.as_str())],
+            )?;
+            collect_elink_ids(&payload, &mut output);
         }
         output.sort();
         output.dedup();
@@ -697,38 +716,12 @@ impl DoiResolver {
     }
 
     fn esummary_sra_runs(&self, ids: &[String]) -> Result<Vec<String>, KiraError> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let id_list = ids.join(",");
-        self.rate_limiter.wait();
-        let response = self
-            .client
-            .get(build_query_url(
-                &format!("{EUTILS_BASE}/esummary.fcgi"),
-                &[("db", "sra"), ("id", id_list.as_str()), ("retmode", "json")],
-            ))
-            .send()
-            .map_err(|err| KiraError::CrossrefHttp(err.to_string()))?;
-        if !response.status().is_success() {
-            return Ok(Vec::new());
-        }
-        let payload: Value = response
-            .json()
-            .map_err(|err| KiraError::CrossrefHttp(err.to_string()))?;
         let mut runs = Vec::new();
-        if let Some(uids) = payload["result"]["uids"].as_array() {
-            for uid in uids {
-                if let Some(uid) = uid.as_str()
-                    && let Some(runs_xml) = payload["result"][uid]["runs"].as_str()
-                {
-                    for cap in RE_RUN_FROM_XML.captures_iter(runs_xml) {
-                        if let Some(m) = cap.get(1) {
-                            runs.push(m.as_str().to_string());
-                        }
-                    }
-                }
-            }
+        for chunk in ids.chunks(EUTILS_BATCH) {
+            let id_list = chunk.join(",");
+            let payload =
+                self.eutils_post("esummary.fcgi", &[("db", "sra"), ("id", id_list.as_str())])?;
+            collect_sra_runs(&payload, &mut runs);
         }
         runs.sort();
         runs.dedup();
@@ -736,42 +729,66 @@ impl DoiResolver {
     }
 
     fn esummary_assembly_accessions(&self, ids: &[String]) -> Result<Vec<String>, KiraError> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let id_list = ids.join(",");
-        self.rate_limiter.wait();
-        let response = self
-            .client
-            .get(build_query_url(
-                &format!("{EUTILS_BASE}/esummary.fcgi"),
-                &[
-                    ("db", "assembly"),
-                    ("id", id_list.as_str()),
-                    ("retmode", "json"),
-                ],
-            ))
-            .send()
-            .map_err(|err| KiraError::CrossrefHttp(err.to_string()))?;
-        if !response.status().is_success() {
-            return Ok(Vec::new());
-        }
-        let payload: Value = response
-            .json()
-            .map_err(|err| KiraError::CrossrefHttp(err.to_string()))?;
         let mut accs = Vec::new();
-        if let Some(uids) = payload["result"]["uids"].as_array() {
-            for uid in uids {
-                if let Some(uid) = uid.as_str()
-                    && let Some(acc) = payload["result"][uid]["assemblyaccession"].as_str()
-                {
-                    accs.push(acc.to_string());
-                }
-            }
+        for chunk in ids.chunks(EUTILS_BATCH) {
+            let id_list = chunk.join(",");
+            let payload = self.eutils_post(
+                "esummary.fcgi",
+                &[("db", "assembly"), ("id", id_list.as_str())],
+            )?;
+            collect_assembly_accessions(&payload, &mut accs);
         }
         accs.sort();
         accs.dedup();
         Ok(accs)
+    }
+}
+
+fn collect_elink_ids(payload: &Value, output: &mut Vec<String>) {
+    if let Some(linksets) = payload["linksets"].as_array() {
+        for linkset in linksets {
+            if let Some(dbs) = linkset["linksetdbs"].as_array() {
+                for db in dbs {
+                    if let Some(links) = db["links"].as_array() {
+                        for link in links {
+                            if let Some(value) = link.as_str() {
+                                output.push(value.to_string());
+                            } else if let Some(num) = link.as_u64() {
+                                output.push(num.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_sra_runs(payload: &Value, runs: &mut Vec<String>) {
+    if let Some(uids) = payload["result"]["uids"].as_array() {
+        for uid in uids {
+            if let Some(uid) = uid.as_str()
+                && let Some(runs_xml) = payload["result"][uid]["runs"].as_str()
+            {
+                for cap in RE_RUN_FROM_XML.captures_iter(runs_xml) {
+                    if let Some(m) = cap.get(1) {
+                        runs.push(m.as_str().to_string());
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn collect_assembly_accessions(payload: &Value, accs: &mut Vec<String>) {
+    if let Some(uids) = payload["result"]["uids"].as_array() {
+        for uid in uids {
+            if let Some(uid) = uid.as_str()
+                && let Some(acc) = payload["result"][uid]["assemblyaccession"].as_str()
+            {
+                accs.push(acc.to_string());
+            }
+        }
     }
 }
 
@@ -1134,22 +1151,52 @@ pub fn extract_ids(texts: &[String]) -> ExtractedIds {
     }
 }
 
-fn looks_like_pdb(candidate: &str, raw_match: &str, context: &str, match_start: usize) -> bool {
+/// Heuristic filter for 4-character PDB candidates found in free text.
+///
+/// Accepts a token when it is explicitly labelled (`PDB 1LYZ`, `PDB: 1lyz`)
+/// or when "pdb"/"rcsb" appears shortly before it. Otherwise the token must be
+/// written entirely in upper case (ids in papers are `1LYZ`, while quantities
+/// such as `10mM`, `24hr`, `50ml` are mixed case) and must not end with a
+/// unit-like suffix.
+pub fn looks_like_pdb(candidate: &str, raw_match: &str, context: &str, match_start: usize) -> bool {
     if candidate.len() != 4 {
         return false;
     }
     if !candidate.chars().any(|c| c.is_ascii_alphabetic()) {
         return false;
     }
-    let prefix_explicit = context[..match_start].to_ascii_lowercase().contains("pdb");
+    if looks_like_year(candidate) {
+        return false;
+    }
     let raw_lower = raw_match.to_ascii_lowercase();
     if raw_lower.starts_with("pdb") {
         return true;
     }
-    if prefix_explicit {
+    let window_start = context[..match_start]
+        .char_indices()
+        .rev()
+        .nth(PDB_CONTEXT_WINDOW)
+        .map(|(i, _)| i)
+        .unwrap_or(0);
+    let before = context[window_start..match_start].to_ascii_lowercase();
+    if before.contains("pdb") || before.contains("rcsb") {
         return true;
     }
-    !looks_like_year(candidate)
+    let token: String = raw_match
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    let all_upper = token
+        .chars()
+        .all(|c| c.is_ascii_digit() || c.is_ascii_uppercase());
+    if !all_upper {
+        return false;
+    }
+    let letters: String = candidate
+        .chars()
+        .skip_while(|c| c.is_ascii_digit())
+        .collect();
+    !PDB_FALSE_POSITIVE_SUFFIXES.contains(&letters.as_str())
 }
 
 fn looks_like_year(candidate: &str) -> bool {

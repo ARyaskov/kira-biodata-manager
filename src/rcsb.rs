@@ -1,4 +1,3 @@
-use std::fs::File;
 use std::path::Path;
 use std::time::Duration;
 
@@ -9,7 +8,7 @@ use serde_json::Value;
 
 use crate::domain::{ProteinFormat, ProteinId};
 use crate::error::KiraError;
-use crate::utils::send_with_retries;
+use crate::utils::{DownloadOptions, download_file, send_with_retries};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct RcsbMetadata {
@@ -50,19 +49,21 @@ impl RcsbHttpClient {
         );
         let client = Client::builder()
             .default_headers(headers)
-            .timeout(Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(120))
             .build()
             .map_err(|err| KiraError::RcsbHttp(err.to_string()))?;
         Ok(Self { client })
     }
 
+    /// Download URL for a structure file. BinaryCIF is served by
+    /// `models.rcsb.org`, text formats by `files.rcsb.org`.
     pub fn structure_url(id: &ProteinId, format: ProteinFormat) -> String {
-        let ext = match format {
-            ProteinFormat::Cif => "cif",
-            ProteinFormat::Pdb => "pdb",
-            ProteinFormat::Bcif => "bcif",
-        };
-        format!("https://files.rcsb.org/download/{}.{}", id.as_str(), ext)
+        match format {
+            ProteinFormat::Cif => format!("https://files.rcsb.org/download/{}.cif", id.as_str()),
+            ProteinFormat::Pdb => format!("https://files.rcsb.org/download/{}.pdb", id.as_str()),
+            ProteinFormat::Bcif => format!("https://models.rcsb.org/{}.bcif", id.as_str()),
+        }
     }
 
     fn metadata_url(id: &ProteinId) -> String {
@@ -91,13 +92,23 @@ impl RcsbClient for RcsbHttpClient {
         destination: &Path,
     ) -> Result<(), KiraError> {
         let url = Self::structure_url(id, format);
-        let response = send_with_retries(|| self.client.get(&url), KiraError::RcsbHttp)?;
-        let mut response = Self::handle_status(response)?;
-        let mut file =
-            File::create(destination).map_err(|err| KiraError::Filesystem(err.to_string()))?;
-        std::io::copy(&mut response, &mut file)
-            .map_err(|err| KiraError::Filesystem(err.to_string()))?;
-        Ok(())
+        match download_file(&self.client, &url, destination, &DownloadOptions::default()) {
+            Ok(_) => Ok(()),
+            Err(KiraError::Download(msg)) if msg.contains("HTTP 404") => {
+                let hint = match format {
+                    ProteinFormat::Pdb => {
+                        " (entries too large for the legacy PDB format are only available as mmCIF/BinaryCIF)"
+                    }
+                    _ => "",
+                };
+                Err(KiraError::RcsbStatus {
+                    status: 404,
+                    message: format!("{} not found as {format}{hint}", id.as_str()),
+                })
+            }
+            Err(KiraError::Download(msg)) => Err(KiraError::RcsbHttp(msg)),
+            Err(other) => Err(other),
+        }
     }
 
     fn fetch_metadata(&self, id: &ProteinId) -> Result<RcsbMetadata, KiraError> {

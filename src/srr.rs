@@ -7,15 +7,19 @@ use walkdir::WalkDir;
 
 use crate::domain::SrrId;
 use crate::error::KiraError;
-use crate::fs_util;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct ToolInfo {
+    /// Kept for metadata compatibility; NCBI `datasets` has no SRA download
+    /// command and is no longer used.
     pub datasets: Option<String>,
     pub sra_toolkit: Option<String>,
 }
 
 pub trait SrrClient: Send + Sync {
+    /// Produces FASTQ files for a run in `destination_dir`. Paired runs yield
+    /// `<run>_1.fastq` / `<run>_2.fastq` (plus an optional unpaired file);
+    /// single-end runs yield `<run>.fastq`. `paired` is a hint only.
     fn download_fastq(
         &self,
         id: &SrrId,
@@ -33,7 +37,6 @@ pub enum SrrToolStatus {
 
 #[derive(Clone, Default)]
 pub struct SystemSrrClient {
-    datasets: Option<PathBuf>,
     prefetch: Option<PathBuf>,
     fasterq_dump: Option<PathBuf>,
 }
@@ -41,7 +44,6 @@ pub struct SystemSrrClient {
 impl SystemSrrClient {
     pub fn new() -> Self {
         Self {
-            datasets: which::which("datasets").ok(),
             prefetch: which::which("prefetch").ok(),
             fasterq_dump: which::which("fasterq-dump").ok(),
         }
@@ -49,11 +51,11 @@ impl SystemSrrClient {
 
     pub fn tool_status(&self) -> SrrToolStatus {
         let mut missing = Vec::new();
+        if self.prefetch.is_none() {
+            missing.push("prefetch (SRA Toolkit)");
+        }
         if self.fasterq_dump.is_none() {
             missing.push("fasterq-dump (SRA Toolkit)");
-        }
-        if self.datasets.is_none() && self.prefetch.is_none() {
-            missing.push("prefetch or datasets (SRA download tool)");
         }
         if missing.is_empty() {
             SrrToolStatus::Ready
@@ -83,7 +85,7 @@ impl SystemSrrClient {
         }
         let output = cmd
             .output()
-            .map_err(|err| KiraError::SrrConversion(err.to_string()))?;
+            .map_err(|err| KiraError::SrrConversion(format!("{}: {err}", program.display())))?;
         if output.status.success() {
             return Ok(());
         }
@@ -96,22 +98,6 @@ impl SystemSrrClient {
         Err(KiraError::SrrConversion(message))
     }
 
-    fn datasets_download(&self, id: &SrrId, zip_path: &Path) -> Result<(), KiraError> {
-        let datasets = self
-            .datasets
-            .as_ref()
-            .ok_or_else(|| KiraError::MissingTool("datasets".to_string()))?;
-        let args = vec![
-            "download".to_string(),
-            "sra".to_string(),
-            "run".to_string(),
-            id.as_str().to_string(),
-            "--filename".to_string(),
-            zip_path.to_string_lossy().to_string(),
-        ];
-        self.run_cmd(datasets.as_path(), &args, None)
-    }
-
     fn prefetch_download(&self, id: &SrrId, out_dir: &Path) -> Result<PathBuf, KiraError> {
         let prefetch = self
             .prefetch
@@ -121,35 +107,39 @@ impl SystemSrrClient {
             id.as_str().to_string(),
             "--output-directory".to_string(),
             out_dir.to_string_lossy().to_string(),
+            "--max-size".to_string(),
+            "u".to_string(),
         ];
         self.run_cmd(prefetch.as_path(), &args, None)?;
-        find_first_ext(out_dir, "sra").ok_or_else(|| {
-            KiraError::Filesystem("prefetch did not produce an .sra file".to_string())
-        })
+        find_first_ext(out_dir, "sra")
+            .or_else(|| find_first_ext(out_dir, "sralite"))
+            .ok_or_else(|| {
+                KiraError::Filesystem("prefetch did not produce an .sra file".to_string())
+            })
     }
 
-    fn fasterq_dump(
-        &self,
-        sra_path: &Path,
-        paired: bool,
-        out_dir: &Path,
-    ) -> Result<Vec<PathBuf>, KiraError> {
+    /// Runs `fasterq-dump --split-3`: paired runs give `_1`/`_2` files plus an
+    /// optional file with unpaired mates, single-end runs give one file.
+    fn fasterq_dump(&self, sra_path: &Path, out_dir: &Path) -> Result<Vec<PathBuf>, KiraError> {
         let fasterq = self.require_fasterq()?;
         let threads = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4)
             .min(16);
-        let mut args = vec![
+        let temp_dir = out_dir.join("tmp");
+        fs::create_dir_all(&temp_dir).map_err(|err| KiraError::Filesystem(err.to_string()))?;
+        let args = vec![
             sra_path.to_string_lossy().to_string(),
+            "--split-3".to_string(),
             "--outdir".to_string(),
             out_dir.to_string_lossy().to_string(),
+            "--temp".to_string(),
+            temp_dir.to_string_lossy().to_string(),
             "--threads".to_string(),
             threads.to_string(),
         ];
-        if paired {
-            args.push("--split-files".to_string());
-        }
         self.run_cmd(fasterq.as_path(), &args, None)?;
+        let _ = fs::remove_dir_all(&temp_dir);
         Ok(find_exts(out_dir, "fastq"))
     }
 }
@@ -158,41 +148,26 @@ impl SrrClient for SystemSrrClient {
     fn download_fastq(
         &self,
         id: &SrrId,
-        paired: bool,
+        _paired: bool,
         destination_dir: &Path,
     ) -> Result<Vec<PathBuf>, KiraError> {
         fs::create_dir_all(destination_dir)
             .map_err(|err| KiraError::Filesystem(err.to_string()))?;
-
-        if self.datasets.is_some() {
-            let zip_path = destination_dir.join(format!("{}.zip", id.as_str()));
-            self.datasets_download(id, &zip_path)?;
-            if zip_path.exists() {
-                let extract_dir = destination_dir.join("extract");
-                fs::create_dir_all(&extract_dir)
-                    .map_err(|err| KiraError::Filesystem(err.to_string()))?;
-                fs_util::validate_zip(&zip_path)?;
-                fs_util::extract_zip(&zip_path, &extract_dir)?;
-                let fastq_files = find_exts(&extract_dir, "fastq");
-                if !fastq_files.is_empty() {
-                    return Ok(fastq_files);
-                }
-                if let Some(sra_path) = find_first_ext(&extract_dir, "sra") {
-                    return self.fasterq_dump(&sra_path, paired, destination_dir);
-                }
-            }
+        if let SrrToolStatus::Missing { message } = self.tool_status() {
+            return Err(KiraError::MissingTool(format!(
+                "{message}; run `kira-bm tools install-sra`"
+            )));
         }
-
-        let sra_path = self.prefetch_download(id, destination_dir)?;
-        self.fasterq_dump(&sra_path, paired, destination_dir)
+        let sra_dir = destination_dir.join("sra");
+        let sra_path = self.prefetch_download(id, &sra_dir)?;
+        let files = self.fasterq_dump(&sra_path, destination_dir)?;
+        let _ = fs::remove_dir_all(&sra_dir);
+        Ok(files)
     }
 
     fn tool_info(&self) -> ToolInfo {
         ToolInfo {
-            datasets: self
-                .datasets
-                .as_ref()
-                .and_then(|path| tool_version(path, &["--version"])),
+            datasets: None,
             sra_toolkit: self
                 .fasterq_dump
                 .as_ref()
@@ -230,7 +205,8 @@ fn find_first_ext(root: &Path, ext: &str) -> Option<PathBuf> {
 }
 
 fn find_exts(root: &Path, ext: &str) -> Vec<PathBuf> {
-    WalkDir::new(root)
+    let mut out: Vec<PathBuf> = WalkDir::new(root)
+        .max_depth(1)
         .into_iter()
         .filter_map(|e| e.ok())
         .filter(|entry| {
@@ -242,5 +218,66 @@ fn find_exts(root: &Path, ext: &str) -> Vec<PathBuf> {
                     .is_some_and(|v| v.eq_ignore_ascii_case(ext))
         })
         .map(|entry| entry.into_path())
-        .collect()
+        .collect();
+    out.sort();
+    out
+}
+
+/// Classification of FASTQ files produced for one run.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FastqLayout {
+    pub read1: Option<PathBuf>,
+    pub read2: Option<PathBuf>,
+    pub single: Option<PathBuf>,
+    /// Unpaired mates emitted by `--split-3` (or ENA) alongside `_1`/`_2`.
+    pub unpaired: Option<PathBuf>,
+}
+
+impl FastqLayout {
+    pub fn is_paired(&self) -> bool {
+        self.read1.is_some() && self.read2.is_some()
+    }
+}
+
+/// Strips `.fastq`, `.fq`, `.gz` layers from a file name.
+fn fastq_stem(name: &str) -> &str {
+    let mut stem = name;
+    for suffix in [".gz", ".fastq", ".fq", ".gz"] {
+        if let Some(s) = stem.strip_suffix(suffix) {
+            stem = s;
+        }
+    }
+    stem
+}
+
+/// Sorts files into mate 1 / mate 2 / single / unpaired by the `_1`, `_2`
+/// suffix convention shared by `fasterq-dump --split-3` and ENA.
+pub fn classify_fastq(files: &[PathBuf]) -> FastqLayout {
+    let mut layout = FastqLayout::default();
+    let mut others: Vec<PathBuf> = Vec::new();
+    for file in files {
+        let Some(name) = file.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let stem = fastq_stem(name);
+        if stem.ends_with("_1") || stem.ends_with("_R1") {
+            layout.read1 = Some(file.clone());
+        } else if stem.ends_with("_2") || stem.ends_with("_R2") {
+            layout.read2 = Some(file.clone());
+        } else {
+            others.push(file.clone());
+        }
+    }
+    others.sort();
+    if layout.is_paired() {
+        layout.unpaired = others.into_iter().next();
+    } else {
+        // Not a proper pair: treat the first remaining (or lone mate) file as single-end.
+        layout.single = others
+            .into_iter()
+            .next()
+            .or_else(|| layout.read1.take())
+            .or_else(|| layout.read2.take());
+    }
+    layout
 }

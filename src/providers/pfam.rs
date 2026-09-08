@@ -1,5 +1,3 @@
-use std::fs::File;
-use std::io::BufWriter;
 use std::path::Path;
 use std::time::Duration;
 
@@ -8,13 +6,22 @@ use reqwest::header::{HeaderMap, HeaderValue, USER_AGENT};
 use serde_json::Value;
 
 use crate::error::KiraError;
-use crate::utils::send_with_retries;
+use crate::utils::{DownloadOptions, download_file, provider_status_error, send_with_retries};
 
 const INTERPRO_API: &str = "https://www.ebi.ac.uk/interpro/api";
+const INTERPRO_WWWAPI: &str = "https://www.ebi.ac.uk/interpro/wwwapi";
+const PROVIDER: &str = "InterPro";
 
 pub trait PfamClient: Send + Sync {
     fn fetch_entry(&self, pfam_id: &str) -> Result<Value, KiraError>;
-    fn download_entry(&self, pfam_id: &str, destination: &Path) -> Result<(), KiraError>;
+    /// Writes `<id>.json` (entry record) and, when available, `<id>.hmm.gz`
+    /// (profile HMM for hmmsearch/hmmscan) into `destination_dir`.
+    /// Returns the file names written.
+    fn download_entry(
+        &self,
+        pfam_id: &str,
+        destination_dir: &Path,
+    ) -> Result<Vec<String>, KiraError>;
 }
 
 #[derive(Clone)]
@@ -32,47 +39,76 @@ impl PfamHttpClient {
         );
         let client = Client::builder()
             .default_headers(headers)
-            .timeout(Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(120))
             .build()
-            .map_err(|err| KiraError::Filesystem(err.to_string()))?;
+            .map_err(|err| KiraError::Provider {
+                provider: PROVIDER.to_string(),
+                message: err.to_string(),
+            })?;
         Ok(Self { client })
     }
 
     fn entry_url(pfam_id: &str) -> String {
         format!("{INTERPRO_API}/entry/pfam/{pfam_id}?format=json")
     }
+
+    fn hmm_url(pfam_id: &str) -> String {
+        format!("{INTERPRO_WWWAPI}/entry/pfam/{pfam_id}?annotation=hmm")
+    }
 }
 
 impl PfamClient for PfamHttpClient {
     fn fetch_entry(&self, pfam_id: &str) -> Result<Value, KiraError> {
         let url = Self::entry_url(pfam_id);
-        let response = send_with_retries(|| self.client.get(&url), KiraError::Filesystem)?;
+        let response = send_with_retries(
+            || self.client.get(&url),
+            |m| KiraError::Provider {
+                provider: PROVIDER.to_string(),
+                message: m,
+            },
+        )?;
         if !response.status().is_success() {
-            return Err(KiraError::Filesystem(format!(
-                "InterPro returned status {}",
-                response.status().as_u16()
-            )));
+            return Err(provider_status_error(PROVIDER, response));
         }
-        response
-            .json()
-            .map_err(|err| KiraError::Filesystem(err.to_string()))
+        response.json().map_err(|err| KiraError::Provider {
+            provider: PROVIDER.to_string(),
+            message: err.to_string(),
+        })
     }
 
-    fn download_entry(&self, pfam_id: &str, destination: &Path) -> Result<(), KiraError> {
+    fn download_entry(
+        &self,
+        pfam_id: &str,
+        destination_dir: &Path,
+    ) -> Result<Vec<String>, KiraError> {
         let payload = self.fetch_entry(pfam_id)?;
-        if let Some(parent) = destination.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|err| KiraError::Filesystem(err.to_string()))?;
-        }
+        std::fs::create_dir_all(destination_dir)
+            .map_err(|err| KiraError::Filesystem(err.to_string()))?;
+        let json_name = format!("{pfam_id}.json");
         let bytes = serde_json::to_vec_pretty(&payload)
             .map_err(|err| KiraError::Filesystem(err.to_string()))?;
-        let file =
-            File::create(destination).map_err(|err| KiraError::Filesystem(err.to_string()))?;
-        let mut writer = BufWriter::new(file);
-        use std::io::Write;
-        writer
-            .write_all(&bytes)
+        std::fs::write(destination_dir.join(&json_name), bytes)
             .map_err(|err| KiraError::Filesystem(err.to_string()))?;
-        Ok(())
+        let mut written = vec![json_name];
+
+        let hmm_name = format!("{pfam_id}.hmm.gz");
+        match download_file(
+            &self.client,
+            &Self::hmm_url(pfam_id),
+            &destination_dir.join(&hmm_name),
+            &DownloadOptions::default(),
+        ) {
+            Ok(_) => written.push(hmm_name),
+            Err(KiraError::Download(msg)) if msg.contains("HTTP 404") => {}
+            Err(KiraError::Download(msg)) => {
+                return Err(KiraError::Provider {
+                    provider: PROVIDER.to_string(),
+                    message: msg,
+                });
+            }
+            Err(other) => return Err(other),
+        }
+        Ok(written)
     }
 }

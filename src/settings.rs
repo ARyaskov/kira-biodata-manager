@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 
 use directories::BaseDirs;
 use serde::{Deserialize, Serialize};
@@ -7,18 +8,37 @@ use serde::{Deserialize, Serialize};
 use crate::error::KiraError;
 
 pub const SETTINGS_FILE: &str = "settings.toml";
-pub const WORKSPACE_FILE: &str = "kira-bm.workspace.json";
 
+/// User-level settings (`~/.config/kira-bm/settings.toml`).
+///
+/// `mirrors` maps a URL prefix to a replacement prefix and is applied to every
+/// download performed through [`crate::utils::download_file`], which lets HPC
+/// sites point kira-bm at a local mirror of NCBI/Ensembl/ENA.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Settings {
     #[serde(default)]
     pub mirrors: BTreeMap<String, String>,
-    #[serde(default)]
-    pub credentials: BTreeMap<String, String>,
 }
 
+static GLOBAL: LazyLock<Settings> = LazyLock::new(|| Settings::load().unwrap_or_default());
+
 impl Settings {
+    /// Settings loaded once per process (used by the download layer).
+    pub fn global() -> &'static Settings {
+        &GLOBAL
+    }
+
     pub fn default_path() -> Option<PathBuf> {
+        if let Ok(dir) = std::env::var("KIRA_BM_CONFIG_DIR")
+            && !dir.trim().is_empty()
+        {
+            return Some(PathBuf::from(dir).join(SETTINGS_FILE));
+        }
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
+            && !xdg.trim().is_empty()
+        {
+            return Some(PathBuf::from(xdg).join("kira-bm").join(SETTINGS_FILE));
+        }
         BaseDirs::new().map(|d| {
             d.home_dir()
                 .join(".config")
@@ -63,39 +83,10 @@ impl Settings {
         for (from, to) in &self.mirrors {
             if let Some(rest) = url.strip_prefix(from.as_str()) {
                 let trimmed = to.trim_end_matches('/');
-                return format!("{trimmed}{rest}");
+                let rest = rest.trim_start_matches('/');
+                return format!("{trimmed}/{rest}");
             }
         }
         url.to_string()
-    }
-
-    pub fn credential(&self, key: &str) -> Option<String> {
-        self.credentials
-            .get(key)
-            .cloned()
-            .or_else(|| std::env::var(key.to_ascii_uppercase().replace('-', "_")).ok())
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Workspace {
-    pub members: Vec<String>,
-}
-
-impl Workspace {
-    pub fn load_from_dir(dir: &Path) -> Result<Option<Self>, KiraError> {
-        let path = dir.join(WORKSPACE_FILE);
-        if !path.exists() {
-            return Ok(None);
-        }
-        let content =
-            std::fs::read_to_string(&path).map_err(|err| KiraError::Filesystem(err.to_string()))?;
-        let ws: Workspace = serde_json::from_str(&content)
-            .map_err(|err| KiraError::ConfigParse(err.to_string()))?;
-        Ok(Some(ws))
-    }
-
-    pub fn member_dirs(&self, base: &Path) -> Vec<PathBuf> {
-        self.members.iter().map(|m| base.join(m)).collect()
     }
 }

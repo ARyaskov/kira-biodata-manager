@@ -101,7 +101,8 @@ impl UniprotHttpClient {
         );
         let client = Client::builder()
             .default_headers(headers)
-            .timeout(Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(30))
+            .timeout(Duration::from_secs(120))
             .build()
             .map_err(|err| KiraError::UniprotHttp(err.to_string()))?;
         Ok(Self { client })
@@ -120,8 +121,10 @@ impl UniprotHttpClient {
         Err(KiraError::UniprotStatus { status, message })
     }
 
+    /// Entry JSON is keyed by the canonical accession; isoform suffixes
+    /// (`P69905-2`) only exist for the FASTA endpoint.
     fn metadata_url(id: &UniprotId) -> String {
-        format!("https://rest.uniprot.org/uniprotkb/{}.json", id.as_str())
+        format!("https://rest.uniprot.org/uniprotkb/{}.json", id.base())
     }
 
     fn fasta_url(id: &UniprotId) -> String {

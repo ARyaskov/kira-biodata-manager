@@ -97,7 +97,11 @@ impl UniprotClient for MockUniprot {
 struct MockGeo;
 
 impl GeoClient for MockGeo {
-    fn fetch_soft_text(&self, _accession: &GeoSeriesAccession) -> Result<String, KiraError> {
+    fn fetch_soft(
+        &self,
+        _accession: &GeoSeriesAccession,
+        _destination: &Path,
+    ) -> Result<(), KiraError> {
         Err(KiraError::GeoHttp("not implemented".to_string()))
     }
 
@@ -110,7 +114,11 @@ impl GeoClient for MockGeo {
 struct MockKnowledge;
 
 impl KnowledgeClient for MockKnowledge {
-    fn download_go(&self, _destination: &Path) -> Result<Vec<u8>, KiraError> {
+    fn download_go(
+        &self,
+        _release: Option<&str>,
+        _destination: &Path,
+    ) -> Result<Vec<u8>, KiraError> {
         Err(KiraError::KnowledgeHttp("not implemented".to_string()))
     }
 
@@ -165,11 +173,7 @@ fn fetch_prefers_cache_over_download() {
     std::fs::write(cache_path.as_std_path(), b"data").unwrap();
 
     let app = make_app(store);
-    let options = FetchOptions {
-        force: false,
-        no_cache: false,
-        dry_run: false,
-    };
+    let options = FetchOptions::default();
 
     let result = app
         .fetch(

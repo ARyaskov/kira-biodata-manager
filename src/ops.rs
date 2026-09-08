@@ -1,14 +1,17 @@
 use std::collections::HashSet;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use rayon::prelude::*;
 use serde::Serialize;
+use serde_json::Value;
 use walkdir::WalkDir;
 
 use crate::config::ResolvedConfig;
+use crate::domain::DatasetSpecifier;
 use crate::error::KiraError;
 use crate::lock::Lockfile;
-use crate::store::Store;
+use crate::store::{LAST_USED_MARKER, Store};
 
 #[derive(Debug, Clone, Serialize)]
 pub struct PruneReport {
@@ -21,11 +24,15 @@ pub struct GcReport {
     pub before_bytes: u64,
     pub after_bytes: u64,
     pub removed: Vec<String>,
+    pub orphaned_metadata_removed: usize,
 }
 
+/// Removes project datasets that are neither listed in the config nor
+/// resolved from one of its DOIs.
 pub fn prune_project(store: &Store, config: &ResolvedConfig) -> Result<PruneReport, KiraError> {
+    let _guard = store.lock_project()?;
     let metadata = Store::list_metadata(store.project_root())?;
-    let wanted: HashSet<(String, String)> = build_wanted(config);
+    let wanted: HashSet<(String, String)> = build_wanted(store, config);
     let mut removed = Vec::new();
     let mut kept = 0;
     for meta in metadata {
@@ -33,17 +40,30 @@ pub fn prune_project(store: &Store, config: &ResolvedConfig) -> Result<PruneRepo
             kept += 1;
             continue;
         }
-        let target = std::path::Path::new(&meta.resolved_path);
+        let target = Path::new(&meta.resolved_path);
         let removed_one = if target.is_dir() {
             std::fs::remove_dir_all(target).is_ok()
         } else if target.is_file() {
             std::fs::remove_file(target).is_ok()
         } else {
-            false
+            true
         };
         if removed_one {
-            let meta_json = store.project_metadata_path(&meta.dataset_type, &meta.id);
+            let meta_json = store.project_metadata_path_fmt(
+                &meta.dataset_type,
+                &meta.id,
+                meta.format.as_deref(),
+            );
             let _ = std::fs::remove_file(meta_json.as_std_path());
+            // protein: sibling metadata files live next to the structure
+            if let Some(parent) = target.parent()
+                && meta.dataset_type == "protein"
+                && std::fs::read_dir(parent)
+                    .map(|mut d| d.next().is_none())
+                    .unwrap_or(false)
+            {
+                let _ = std::fs::remove_dir(parent);
+            }
             removed.push(format!("{}:{}", meta.dataset_type, meta.id));
         }
     }
@@ -57,9 +77,14 @@ pub fn prune_project(store: &Store, config: &ResolvedConfig) -> Result<PruneRepo
         }
         lock.save(&lock_path)?;
     }
+    removed.sort();
+    removed.dedup();
     Ok(PruneReport { removed, kept })
 }
 
+/// Garbage-collects the global cache down to `max_bytes`, least recently used
+/// first ("used" = last fetch that hit or filled the entry). Orphaned cache
+/// metadata records are removed as well.
 pub fn gc_cache(store: &Store, max_bytes: u64) -> Result<GcReport, KiraError> {
     let cache_root = store.cache_root().as_std_path().to_path_buf();
     if !cache_root.exists() {
@@ -67,66 +92,99 @@ pub fn gc_cache(store: &Store, max_bytes: u64) -> Result<GcReport, KiraError> {
             before_bytes: 0,
             after_bytes: 0,
             removed: Vec::new(),
+            orphaned_metadata_removed: 0,
         });
     }
     let before_bytes = dir_size(&cache_root)?;
-    if before_bytes <= max_bytes {
-        return Ok(GcReport {
-            before_bytes,
-            after_bytes: before_bytes,
-            removed: Vec::new(),
-        });
-    }
-    let mut entries: Vec<(std::path::PathBuf, std::time::SystemTime, u64)> = Vec::new();
-    for sub in std::fs::read_dir(&cache_root)
-        .map_err(|err| KiraError::Filesystem(err.to_string()))?
-        .flatten()
-    {
-        let path = sub.path();
-        if !path.is_dir() {
-            continue;
-        }
-        for child in std::fs::read_dir(&path)
+    let mut removed = Vec::new();
+    if before_bytes > max_bytes {
+        let mut entries: Vec<(PathBuf, SystemTime, u64)> = Vec::new();
+        for sub in std::fs::read_dir(&cache_root)
             .map_err(|err| KiraError::Filesystem(err.to_string()))?
             .flatten()
         {
-            let cp = child.path();
-            let modified = child
-                .metadata()
-                .and_then(|m| m.modified())
-                .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-            let size = if cp.is_dir() {
-                dir_size(&cp)?
-            } else {
-                child.metadata().map(|m| m.len()).unwrap_or(0)
-            };
-            entries.push((cp, modified, size));
+            let path = sub.path();
+            let name = sub.file_name().to_string_lossy().to_string();
+            if !path.is_dir() || name == "metadata" || name == "logs" || name.starts_with('.') {
+                continue;
+            }
+            for child in std::fs::read_dir(&path)
+                .map_err(|err| KiraError::Filesystem(err.to_string()))?
+                .flatten()
+            {
+                let cp = child.path();
+                if child.file_name().to_string_lossy().starts_with('.') {
+                    continue;
+                }
+                let last_used = last_used(&cp);
+                let size = if cp.is_dir() {
+                    dir_size(&cp)?
+                } else {
+                    child.metadata().map(|m| m.len()).unwrap_or(0)
+                };
+                entries.push((cp, last_used, size));
+            }
         }
-    }
-    entries.sort_by_key(|(_, m, _)| *m);
+        entries.sort_by_key(|(_, m, _)| *m);
 
-    let mut current = before_bytes;
-    let mut removed = Vec::new();
-    for (path, _, size) in entries {
-        if current <= max_bytes {
-            break;
-        }
-        let res = if path.is_dir() {
-            std::fs::remove_dir_all(&path)
-        } else {
-            std::fs::remove_file(&path)
-        };
-        if res.is_ok() {
-            current = current.saturating_sub(size);
-            removed.push(path.to_string_lossy().to_string());
+        let mut current = before_bytes;
+        for (path, _, size) in entries {
+            if current <= max_bytes {
+                break;
+            }
+            let res = if path.is_dir() {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_file(&path)
+            };
+            if res.is_ok() {
+                current = current.saturating_sub(size);
+                removed.push(path.to_string_lossy().to_string());
+            }
         }
     }
-    let after_bytes = dir_size(&cache_root).unwrap_or(current);
+    let orphaned_metadata_removed = remove_orphaned_metadata(store.cache_root())?;
+    let after_bytes = dir_size(&cache_root)?;
     Ok(GcReport {
         before_bytes,
         after_bytes,
         removed,
+        orphaned_metadata_removed,
     })
+}
+
+/// Marker mtime when present, directory mtime otherwise.
+fn last_used(path: &Path) -> SystemTime {
+    let marker = path.join(LAST_USED_MARKER);
+    std::fs::metadata(&marker)
+        .or_else(|_| std::fs::metadata(path))
+        .and_then(|m| m.modified())
+        .unwrap_or(SystemTime::UNIX_EPOCH)
+}
+
+/// Deletes `metadata/<type>/<id>.json` records whose dataset is gone.
+pub fn remove_orphaned_metadata(root: &camino::Utf8Path) -> Result<usize, KiraError> {
+    let metadata_root = root.join("metadata");
+    if !metadata_root.as_std_path().exists() {
+        return Ok(0);
+    }
+    let mut removed = 0usize;
+    for entry in WalkDir::new(metadata_root.as_std_path())
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file() && e.path().extension().is_some_and(|x| x == "json"))
+    {
+        let Some(path) = camino::Utf8Path::from_path(entry.path()) else {
+            continue;
+        };
+        let Some(meta) = Store::read_metadata(root, path) else {
+            continue;
+        };
+        if !Path::new(&meta.resolved_path).exists() && std::fs::remove_file(entry.path()).is_ok() {
+            removed += 1;
+        }
+    }
+    Ok(removed)
 }
 
 pub fn dir_size(root: &Path) -> Result<u64, KiraError> {
@@ -140,22 +198,27 @@ pub fn dir_size(root: &Path) -> Result<u64, KiraError> {
     Ok(total)
 }
 
-fn build_wanted(config: &ResolvedConfig) -> HashSet<(String, String)> {
+fn build_wanted(store: &Store, config: &ResolvedConfig) -> HashSet<(String, String)> {
     let mut set = HashSet::new();
-    for p in &config.proteins {
-        set.insert(("protein".to_string(), p.id.as_str().to_string()));
-    }
-    for g in &config.genomes {
-        set.insert(("genome".to_string(), g.accession.as_str().to_string()));
-    }
-    for s in &config.srr {
-        set.insert(("srr".to_string(), s.id.as_str().to_string()));
-    }
-    for u in &config.uniprot {
-        set.insert(("uniprot".to_string(), u.id.as_str().to_string()));
-    }
-    for d in &config.doi {
-        set.insert(("doi".to_string(), d.id.as_str().to_string()));
+    for spec in config.specifiers() {
+        set.insert((spec.dataset_type().to_string(), spec.id()));
+        if let DatasetSpecifier::Doi(doi) = &spec {
+            // datasets hydrated from a DOI are wanted as long as the DOI is
+            let path = store.project_doi_resolution_path(doi);
+            if let Ok(content) = std::fs::read_to_string(path.as_std_path())
+                && let Ok(value) = serde_json::from_str::<Value>(&content)
+                && let Some(targets) = value.get("resolved_targets").and_then(|v| v.as_array())
+            {
+                for t in targets {
+                    if let (Some(dt), Some(id)) = (
+                        t.get("dataset_type").and_then(|v| v.as_str()),
+                        t.get("id").and_then(|v| v.as_str()),
+                    ) {
+                        set.insert((dt.to_string(), id.to_string()));
+                    }
+                }
+            }
+        }
     }
     set
 }

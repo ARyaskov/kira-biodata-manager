@@ -2,6 +2,7 @@ use std::collections::VecDeque;
 use std::fs::OpenOptions;
 use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
+use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -142,6 +143,9 @@ pub struct Tui {
     kind: ProgressSinkKind,
     state: Arc<Mutex<AppState>>,
     log_writer: Arc<Mutex<Option<BufWriter<fs::File>>>>,
+    /// Store size scan running in the background (it walks the whole cache,
+    /// which must never block the UI thread).
+    summary_rx: Option<Receiver<Option<StoreSummary>>>,
     input: String,
     cursor: usize,
     history: Vec<String>,
@@ -192,16 +196,16 @@ impl ProgressSink for TuiProgress {
 
 impl Tui {
     pub fn new(kind: ProgressSinkKind) -> Self {
-        let summary = compute_store_summary().unwrap_or(StoreSummary {
+        let summary = StoreSummary {
             project_count: 0,
             project_bytes: 0,
             cache_count: 0,
             cache_bytes: 0,
             cache_ok: false,
-        });
+        };
         let logs = load_log_history();
         let log_writer = Arc::new(Mutex::new(open_log_writer()));
-        Self {
+        let mut tui = Self {
             kind,
             state: Arc::new(Mutex::new(AppState {
                 status: "ready".to_string(),
@@ -221,7 +225,7 @@ impl Tui {
                 input_mode: InputMode::Command,
                 dataset: None,
                 store_summary: summary,
-                summary_updated: Instant::now(),
+                summary_updated: Instant::now() - SUMMARY_TTL,
                 started: Instant::now(),
                 active: false,
                 finished: false,
@@ -230,12 +234,23 @@ impl Tui {
                 last_hint_update: Instant::now(),
             })),
             log_writer,
+            summary_rx: None,
             input: String::new(),
             cursor: 0,
             history: Vec::new(),
             history_index: None,
             log_scroll: 0,
-        }
+        };
+        tui.refresh_metrics();
+        tui
+    }
+
+    fn spawn_summary_scan(&mut self) {
+        let (tx, rx) = channel();
+        thread::spawn(move || {
+            let _ = tx.send(compute_store_summary());
+        });
+        self.summary_rx = Some(rx);
     }
 
     pub fn run<F, R>(&mut self, f: F) -> miette::Result<R>
@@ -395,7 +410,19 @@ impl Tui {
     }
 
     pub fn finish_fetch(&mut self, result: &crate::app::FetchResult) -> miette::Result<()> {
-        if let Some(item) = result.items.first()
+        for item in result.errors() {
+            self.note_error(&format!(
+                "error: {}:{}: {}",
+                item.dataset_type,
+                item.id,
+                item.error.as_deref().unwrap_or("")
+            ));
+        }
+        if let Some(item) = result
+            .items
+            .iter()
+            .find(|i| i.error.is_none())
+            .or(result.items.first())
             && let Ok(mut state) = self.state.lock()
         {
             let (name, organism) = load_uniprot_details(
@@ -446,13 +473,11 @@ impl Tui {
     }
 
     pub fn finish_clear(&mut self) -> miette::Result<()> {
-        if let Some(summary) = compute_store_summary()
-            && let Ok(mut state) = self.state.lock()
-        {
-            state.store_summary = summary;
-            state.summary_updated = Instant::now();
+        if let Ok(mut state) = self.state.lock() {
+            state.summary_updated = Instant::now() - SUMMARY_TTL;
             state.view = View::Operational;
         }
+        self.refresh_metrics();
         Ok(())
     }
 
@@ -651,7 +676,7 @@ impl Tui {
         }
     }
 
-    fn refresh_metrics(&self) {
+    fn refresh_metrics(&mut self) {
         let needs_summary = {
             if let Ok(state) = self.state.lock() {
                 state.summary_updated.elapsed() >= SUMMARY_TTL
@@ -659,11 +684,25 @@ impl Tui {
                 false
             }
         };
-        let new_summary = if needs_summary {
-            compute_store_summary()
-        } else {
-            None
-        };
+        if needs_summary && self.summary_rx.is_none() {
+            self.spawn_summary_scan();
+        }
+        let mut new_summary = None;
+        if let Some(rx) = &self.summary_rx {
+            match rx.try_recv() {
+                Ok(result) => {
+                    new_summary = result;
+                    self.summary_rx = None;
+                    if new_summary.is_none()
+                        && let Ok(mut state) = self.state.lock()
+                    {
+                        state.summary_updated = Instant::now();
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.summary_rx = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
         if let Ok(mut state) = self.state.lock() {
             if state.active {
                 let elapsed = state.started.elapsed().as_secs_f64().max(0.1);
@@ -1575,11 +1614,13 @@ fn append_log_line(writer: &Mutex<Option<BufWriter<fs::File>>>, line: &str) {
     let _ = w.flush();
 }
 
+/// Session log lives in the cache (never inside the project store, which is
+/// hashed, exported and cleared).
 fn log_file_path() -> Option<PathBuf> {
     let store = Store::new().ok()?;
     Some(
         store
-            .project_root()
+            .cache_root()
             .as_std_path()
             .join("logs")
             .join("kira-bm.log"),

@@ -30,3 +30,20 @@ fn extract_ids_from_text() {
     assert!(extracted.uniprot.contains(&"P69905".to_string()));
     assert!(extracted.ena_runs.contains(&"ERR123456".to_string()));
 }
+
+#[test]
+fn pdb_extraction_ignores_units_and_years() {
+    let texts = vec![
+        "Cells were treated with 10mM NaCl for 24hr in 2019, 50ml volumes, 1st passage."
+            .to_string(),
+        "Structures 1LYZ and 4hhb (PDB) were used; see also pdb 2abc.".to_string(),
+    ];
+    let extracted = extract_ids(&texts);
+    assert!(extracted.pdb.contains(&"1LYZ".to_string()));
+    assert!(extracted.pdb.contains(&"2ABC".to_string()));
+    assert!(!extracted.pdb.iter().any(|p| p == "10MM"
+        || p == "24HR"
+        || p == "50ML"
+        || p == "2019"
+        || p == "4HHB"));
+}

@@ -41,5 +41,5 @@ fn layout_paths() {
     assert!(normalize(expr10x_path.as_str()).ends_with("expression10x/GSE102902"));
 
     let go_cache = store.cache_kb_dir("go");
-    assert!(normalize(go_cache.as_str()).contains("metadata/go"));
+    assert!(normalize(go_cache.as_str()).ends_with("knowledge/go"));
 }

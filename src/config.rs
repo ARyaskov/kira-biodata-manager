@@ -3,23 +3,42 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::domain::{Doi, GenomeAccession, ProteinFormat, ProteinId, SrrFormat, SrrId, UniprotId};
+use crate::domain::{
+    DatasetSpecifier, Doi, EnsemblSpecies, GenomeAccession, GeoSeriesAccession, PfamId,
+    ProteinFormat, ProteinId, SrrFormat, SrrId, UniprotId,
+};
 use crate::error::KiraError;
 
-#[derive(Debug, Deserialize, Serialize)]
+/// `kira-bm.json`. Unknown keys are rejected so that typos (or dataset types
+/// not supported by this version) never get silently ignored.
+#[derive(Debug, Default, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Config {
     #[serde(default)]
     pub schema_version: Option<u32>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub proteins: Vec<ProteinEntry>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub genomes: Vec<GenomeEntry>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub srr: Vec<SrrEntry>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uniprot: Vec<UniprotEntry>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub doi: Vec<DoiEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expression: Vec<IdEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub expression10x: Vec<IdEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alphafold: Vec<IdEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ensembl: Vec<IdEntry>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pfam: Vec<IdEntry>,
+    /// Knowledge bases: `go`, `go@YYYY-MM-DD`, `kegg`, `reactome`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub knowledge: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -73,6 +92,7 @@ pub enum DoiEntry {
 pub struct DoiEntryObject {
     pub id: String,
 }
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(untagged)]
 pub enum SrrEntry {
@@ -89,6 +109,28 @@ pub struct SrrEntryObject {
     pub paired: Option<bool>,
 }
 
+/// Generic entry for dataset types without extra options.
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(untagged)]
+pub enum IdEntry {
+    Shorthand(String),
+    Detailed(IdEntryObject),
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+pub struct IdEntryObject {
+    pub id: String,
+}
+
+impl IdEntry {
+    pub fn id(&self) -> &str {
+        match self {
+            IdEntry::Shorthand(v) => v,
+            IdEntry::Detailed(obj) => &obj.id,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ProteinRequest {
     pub id: ProteinId,
@@ -99,16 +141,6 @@ pub struct ProteinRequest {
 pub struct GenomeRequest {
     pub accession: GenomeAccession,
     pub include: Vec<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct ResolvedConfig {
-    pub schema_version: u32,
-    pub proteins: Vec<ProteinRequest>,
-    pub genomes: Vec<GenomeRequest>,
-    pub srr: Vec<SrrRequest>,
-    pub uniprot: Vec<UniprotRequest>,
-    pub doi: Vec<DoiRequest>,
 }
 
 #[derive(Debug, Clone)]
@@ -126,6 +158,69 @@ pub struct UniprotRequest {
 #[derive(Debug, Clone)]
 pub struct DoiRequest {
     pub id: Doi,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ResolvedConfig {
+    pub schema_version: u32,
+    pub proteins: Vec<ProteinRequest>,
+    pub genomes: Vec<GenomeRequest>,
+    pub srr: Vec<SrrRequest>,
+    pub uniprot: Vec<UniprotRequest>,
+    pub doi: Vec<DoiRequest>,
+    pub expression: Vec<GeoSeriesAccession>,
+    pub expression10x: Vec<GeoSeriesAccession>,
+    pub alphafold: Vec<UniprotId>,
+    pub ensembl: Vec<EnsemblSpecies>,
+    pub pfam: Vec<PfamId>,
+    pub knowledge: Vec<DatasetSpecifier>,
+}
+
+impl ResolvedConfig {
+    /// Every dataset requested by the config, in fetch order.
+    pub fn specifiers(&self) -> Vec<DatasetSpecifier> {
+        let mut out = Vec::new();
+        out.extend(
+            self.proteins
+                .iter()
+                .map(|p| DatasetSpecifier::Protein(p.id.clone())),
+        );
+        out.extend(
+            self.genomes
+                .iter()
+                .map(|g| DatasetSpecifier::Genome(g.accession.clone())),
+        );
+        out.extend(self.srr.iter().map(|s| DatasetSpecifier::Srr(s.id.clone())));
+        out.extend(
+            self.uniprot
+                .iter()
+                .map(|u| DatasetSpecifier::Uniprot(u.id.clone())),
+        );
+        out.extend(
+            self.expression
+                .iter()
+                .map(|e| DatasetSpecifier::Expression(e.clone())),
+        );
+        out.extend(
+            self.expression10x
+                .iter()
+                .map(|e| DatasetSpecifier::Expression10x(e.clone())),
+        );
+        out.extend(
+            self.alphafold
+                .iter()
+                .map(|a| DatasetSpecifier::Alphafold(a.clone())),
+        );
+        out.extend(
+            self.ensembl
+                .iter()
+                .map(|e| DatasetSpecifier::Ensembl(e.clone())),
+        );
+        out.extend(self.pfam.iter().map(|p| DatasetSpecifier::Pfam(p.clone())));
+        out.extend(self.knowledge.iter().cloned());
+        out.extend(self.doi.iter().map(|d| DatasetSpecifier::Doi(d.id.clone())));
+        out
+    }
 }
 
 pub struct ConfigLoader;
@@ -177,7 +272,7 @@ impl ConfigLoader {
                 }),
                 GenomeEntry::Detailed(obj) => Ok(GenomeRequest {
                     accession: obj.accession.parse()?,
-                    include: obj.include.unwrap_or_else(default_genome_include),
+                    include: normalize_include(obj.include.unwrap_or_else(default_genome_include)),
                 }),
             })
             .collect::<Result<Vec<_>, KiraError>>()?;
@@ -221,6 +316,25 @@ impl ConfigLoader {
             })
             .collect::<Result<Vec<_>, KiraError>>()?;
 
+        let expression = parse_ids::<GeoSeriesAccession>(&config.expression)?;
+        let expression10x = parse_ids::<GeoSeriesAccession>(&config.expression10x)?;
+        let alphafold = parse_ids::<UniprotId>(&config.alphafold)?;
+        let ensembl = parse_ids::<EnsemblSpecies>(&config.ensembl)?;
+        let pfam = parse_ids::<PfamId>(&config.pfam)?;
+        let knowledge = config
+            .knowledge
+            .iter()
+            .map(|name| {
+                let spec: DatasetSpecifier = name.parse()?;
+                match spec {
+                    DatasetSpecifier::Go(_)
+                    | DatasetSpecifier::Kegg
+                    | DatasetSpecifier::Reactome => Ok(spec),
+                    _ => Err(KiraError::InvalidKnowledgeSpecifier(name.clone())),
+                }
+            })
+            .collect::<Result<Vec<_>, KiraError>>()?;
+
         Ok(ResolvedConfig {
             schema_version,
             proteins,
@@ -228,8 +342,20 @@ impl ConfigLoader {
             srr,
             uniprot,
             doi,
+            expression,
+            expression10x,
+            alphafold,
+            ensembl,
+            pfam,
+            knowledge,
         })
     }
+}
+
+fn parse_ids<T: std::str::FromStr<Err = KiraError>>(
+    entries: &[IdEntry],
+) -> Result<Vec<T>, KiraError> {
+    entries.iter().map(|e| e.id().parse::<T>()).collect()
 }
 
 pub fn default_genome_include() -> Vec<String> {
@@ -239,4 +365,14 @@ pub fn default_genome_include() -> Vec<String> {
         "protein".to_string(),
         "seq-report".to_string(),
     ]
+}
+
+/// Sorted, de-duplicated include list (used as part of the cache identity).
+pub fn normalize_include(mut include: Vec<String>) -> Vec<String> {
+    include
+        .iter_mut()
+        .for_each(|s| *s = s.trim().to_ascii_lowercase());
+    include.sort();
+    include.dedup();
+    include
 }
