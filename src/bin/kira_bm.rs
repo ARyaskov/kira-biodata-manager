@@ -205,6 +205,14 @@ struct FetchArgs {
     #[arg(long)]
     dry_run: bool,
 
+    /// Verify each artifact against kira-bm.lock before placing it
+    #[arg(long)]
+    locked: bool,
+
+    /// Use only the project store and local cache
+    #[arg(long, conflicts_with = "force")]
+    offline: bool,
+
     /// For expression: also download per-sample supplementary files
     #[arg(long)]
     samples: bool,
@@ -446,6 +454,8 @@ fn parse_tui_command(input: &str) -> miette::Result<DataCommand> {
         force: rest.contains(&"--force"),
         no_cache: rest.contains(&"--no-cache"),
         dry_run: rest.contains(&"--dry-run"),
+        locked: rest.contains(&"--locked"),
+        offline: rest.contains(&"--offline"),
         paired: rest.contains(&"--paired"),
         samples: rest.contains(&"--samples"),
         ..FetchArgs::default()
@@ -637,6 +647,8 @@ fn run_fetch<
         force,
         no_cache,
         dry_run,
+        locked,
+        offline,
         samples,
     } = args;
 
@@ -665,6 +677,8 @@ fn run_fetch<
         force,
         no_cache,
         dry_run,
+        locked,
+        offline,
         geo_samples: samples,
     };
     let overrides = build_overrides(specifier.as_ref(), format, paired)?;

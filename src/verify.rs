@@ -37,7 +37,7 @@ pub enum VerifyStatus {
 
 pub fn verify_project(store: &Store) -> Result<VerifyReport, KiraError> {
     let lock_path = Lockfile::project_path(store.project_root());
-    let lock = Lockfile::load(&lock_path)?;
+    let lock = Lockfile::load_required(&lock_path)?;
     let entries: Vec<_> = lock.entries.values().cloned().collect();
     let project_root = store.project_root();
 
@@ -81,10 +81,7 @@ fn verify_entry(project_root: &Utf8Path, entry: &LockEntry) -> VerifyItem {
             Some(format!("path not found: {}", target.display())),
         );
     }
-    let computed = match entry.kind {
-        LockKind::File => sha256_file(&target),
-        LockKind::Directory => sha256_dir(&target),
-    };
+    let computed = artifact_digest(&target, entry);
     match computed {
         Ok(digest) if digest == entry.digest => item(VerifyStatus::Ok, None),
         Ok(digest) => item(
@@ -92,5 +89,25 @@ fn verify_entry(project_root: &Utf8Path, entry: &LockEntry) -> VerifyItem {
             Some(format!("expected {} got {}", entry.digest, digest)),
         ),
         Err(err) => item(VerifyStatus::Missing, Some(err.to_string())),
+    }
+}
+
+pub(crate) fn artifact_digest(
+    path: &std::path::Path,
+    entry: &LockEntry,
+) -> Result<String, KiraError> {
+    if entry.algorithm != "sha256" {
+        return Err(KiraError::VerifyFailed(format!(
+            "unsupported digest algorithm {}",
+            entry.algorithm
+        )));
+    }
+    match entry.kind {
+        LockKind::File if path.is_file() => sha256_file(path),
+        LockKind::Directory if path.is_dir() => sha256_dir(path),
+        _ => Err(KiraError::VerifyFailed(format!(
+            "{}: missing artifact or unexpected file type",
+            path.display()
+        ))),
     }
 }

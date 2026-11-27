@@ -46,6 +46,8 @@ pub struct FetchOptions {
     pub force: bool,
     pub no_cache: bool,
     pub dry_run: bool,
+    pub locked: bool,
+    pub offline: bool,
     /// `expression:` also downloads per-sample supplementary files
     /// (series-level files only by default).
     pub geo_samples: bool,
@@ -408,9 +410,12 @@ impl<
             self.store.cleanup_stale_temp();
             Some(guard)
         };
+        if options.locked {
+            Lockfile::load_required(&Lockfile::project_path(self.store.project_root()))?;
+        }
         let mut result = self.fetch_inner(specifier, config, overrides, options.clone(), sink)?;
         result.failed = result.items.iter().filter(|i| i.error.is_some()).count();
-        if !options.dry_run {
+        if !options.dry_run && !options.locked {
             self.update_lockfile(&result.items, sink)?;
         }
         Ok(result)
@@ -668,7 +673,16 @@ impl<
                 resolved_path: rel,
                 size_bytes: size,
                 recorded_at: now_iso(),
-                source_urls: Vec::new(),
+                source_urls: item
+                    .options
+                    .as_ref()
+                    .and_then(|opts| opts.get("source_urls"))
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect(),
                 options: item.options.clone(),
             });
             changed = true;
@@ -966,17 +980,78 @@ impl<
         } else {
             (None, None)
         };
-        let project_exists = p.project_target.as_std_path().exists()
-            && has_file_with_suffix(&p.project_target, p.required_suffix.as_deref());
-        let cache_exists = !options.no_cache
-            && p.cache_target.as_std_path().exists()
-            && has_file_with_suffix(&p.cache_target, p.required_suffix.as_deref());
+        let lock = options
+            .locked
+            .then(|| Lockfile::load_required(&Lockfile::project_path(self.store.project_root())))
+            .transpose()?;
+        let expected = lock
+            .as_ref()
+            .map(|lock| {
+                lock.get(p.dataset_type, &p.id, p.format.as_deref())
+                    .ok_or_else(|| {
+                        KiraError::VerifyFailed(format!(
+                            "{} is absent from the lockfile",
+                            Lockfile::key(p.dataset_type, &p.id, p.format.as_deref()),
+                        ))
+                    })
+            })
+            .transpose()?;
+        if let Some(entry) = expected
+            && Lockfile::resolve_entry_path(self.store.project_root(), entry)
+                != p.project_target.as_std_path()
+        {
+            return Err(KiraError::VerifyFailed(format!(
+                "{}: locked path differs from the requested destination",
+                p.id
+            )));
+        }
+        let digest_matches = |path: &Utf8Path| {
+            expected.is_none_or(|entry| {
+                crate::verify::artifact_digest(path.as_std_path(), entry)
+                    .is_ok_and(|digest| digest == entry.digest)
+            })
+        };
+        let project_meta = Store::find_metadata(
+            self.store.project_root(),
+            p.dataset_type,
+            &p.id,
+            p.format.as_deref(),
+        );
+        let cache_meta = if options.no_cache {
+            None
+        } else {
+            Store::find_metadata(
+                self.store.cache_root(),
+                p.dataset_type,
+                &p.id,
+                p.format.as_deref(),
+            )
+        };
+        let can_reuse = |path: &Utf8Path, metadata: Option<&Metadata>| {
+            path.exists()
+                && has_file_with_suffix(path, p.required_suffix.as_deref())
+                && options_match(
+                    metadata
+                        .and_then(|m| m.options.as_ref())
+                        .or_else(|| expected.and_then(|entry| entry.options.as_ref())),
+                    p.request_options.as_ref(),
+                )
+                && digest_matches(path)
+        };
+        let project_exists = !options.force && can_reuse(&p.project_target, project_meta.as_ref());
+        let cache_exists =
+            !options.force && !options.no_cache && can_reuse(&p.cache_target, cache_meta.as_ref());
 
         if options.dry_run {
-            let action = if !options.force && project_exists {
+            let action = if project_exists {
                 "project"
-            } else if !options.force && cache_exists {
+            } else if cache_exists {
                 "cache"
+            } else if options.offline {
+                return Err(KiraError::VerifyFailed(format!(
+                    "{}: no matching local artifact",
+                    p.id
+                )));
             } else {
                 "dry-run"
             };
@@ -986,20 +1061,7 @@ impl<
         }
 
         self.store.ensure_project_root()?;
-
-        let project_meta = Store::find_metadata(
-            self.store.project_root(),
-            p.dataset_type,
-            &p.id,
-            p.format.as_deref(),
-        );
-        if !options.force
-            && project_exists
-            && options_match(
-                project_meta.as_ref().and_then(|m| m.options.as_ref()),
-                p.request_options.as_ref(),
-            )
-        {
+        if project_exists {
             emit(sink, "phase=Store; already in project store");
             if cache_exists {
                 Store::touch_last_used(cache_dir_of(&p).as_std_path());
@@ -1015,22 +1077,13 @@ impl<
             return Ok(item);
         }
 
-        let cache_meta = Store::find_metadata(
-            self.store.cache_root(),
-            p.dataset_type,
-            &p.id,
-            p.format.as_deref(),
-        );
-        if !options.force
-            && cache_exists
-            && options_match(
-                cache_meta.as_ref().and_then(|m| m.options.as_ref()),
-                p.request_options.as_ref(),
-            )
-        {
+        if cache_exists {
             emit(sink, "phase=Store; using cached dataset");
             Self::place(p.kind, &p.cache_target, &p.project_target)?;
-            let opts = cache_meta.as_ref().and_then(|m| m.options.clone());
+            let opts = cache_meta
+                .as_ref()
+                .and_then(|m| m.options.clone())
+                .or_else(|| expected.and_then(|entry| entry.options.clone()));
             self.write_store_metadata(
                 &p,
                 self.store.project_root(),
@@ -1046,6 +1099,13 @@ impl<
                 .map(str::to_string);
             item.options = opts;
             return Ok(item);
+        }
+
+        if options.offline {
+            return Err(KiraError::VerifyFailed(format!(
+                "{}: no matching local artifact",
+                p.id
+            )));
         }
 
         emit(sink, "phase=Prepare; preparing download");
@@ -1067,6 +1127,12 @@ impl<
         emit(sink, "phase=Fetch; downloading");
         let start = std::time::Instant::now();
         let produced = produce(&staging)?;
+        if !digest_matches(&staging) {
+            return Err(KiraError::VerifyFailed(format!(
+                "{}: downloaded content differs from the lockfile",
+                p.id
+            )));
+        }
         emit(
             sink,
             format!(
@@ -1182,7 +1248,7 @@ impl<
                 }
             }
             Ok(Produced {
-                options: None,
+                options: Some(json!({ "source_urls": [crate::rcsb::RcsbHttpClient::structure_url(&id, format)] })),
                 release,
             })
         })
@@ -1469,7 +1535,7 @@ impl<
             };
             write_json(metadata_dir.join("metadata.json").as_std_path(), &meta)?;
             Ok(Produced {
-                options: Some(json!({ "samples": samples_included, "n_files": meta.files.len() })),
+                options: Some(json!({ "samples_included": samples_included, "n_files": meta.files.len(), "source_urls": urls })),
                 release: None,
             })
         })
@@ -1577,7 +1643,7 @@ impl<
             };
             write_json(dir.join("metadata.json").as_std_path(), &meta)?;
             Ok(Produced {
-                options: None,
+                options: Some(json!({ "source_urls": meta.source_urls })),
                 release,
             })
         })
@@ -1753,36 +1819,50 @@ impl<
             self.store.ensure_project_root()?;
         }
 
+        let id = doi.as_str();
+        let project_target = self.store.project_doi_dir(&doi);
         let resolution_path = self.store.project_doi_resolution_path(&doi);
-        let resolution = if !options.force && resolution_path.as_std_path().exists() {
-            read_doi_resolution(&resolution_path)?
-        } else {
-            emit(sink, "phase=Fetch; resolving Crossref metadata");
-            emit(sink, "crossref.request");
-            let resolver = DoiResolver::new()?;
-            let result = resolver.resolve_with_progress(&doi, |msg| emit(sink, msg))?;
-            emit(sink, "phase=Verify; validating identifiers");
-            result
-        };
-
-        if !options.dry_run {
-            let dir = self.store.project_doi_dir(&doi);
-            fs::create_dir_all(dir.as_std_path()).map_err(fs_err)?;
-            emit(sink, "phase=Store; writing provenance");
-            write_doi_resolution(&resolution_path, &resolution)?;
-            let meta = Metadata {
-                source: "crossref".to_string(),
-                dataset_type: "doi".to_string(),
-                id: doi.as_str().to_string(),
+        let cache_target = self
+            .store
+            .cache_root()
+            .join("doi")
+            .join(project_target.file_name().expect("encoded DOI directory"));
+        let provenance = self.materialize(
+            Placement {
+                dataset_type: "doi",
+                id: id.to_owned(),
                 format: None,
-                downloaded_at: iso_timestamp(),
-                tool: format!("kira-bm/{}", env!("CARGO_PKG_VERSION")),
-                resolved_path: Store::relativize(self.store.project_root(), &dir),
-                options: None,
-            };
-            Store::write_metadata(&self.store.project_doi_metadata_path(&doi), &meta)?;
+                source: "crossref",
+                kind: TargetKind::Dir,
+                project_target,
+                cache_target,
+                request_options: None,
+                required_suffix: Some("doi_resolution.json".to_owned()),
+            },
+            &options,
+            sink,
+            |staging| {
+                emit(sink, "phase=Fetch; resolving Crossref metadata");
+                let resolver = DoiResolver::new()?;
+                let resolution = resolver.resolve_with_progress(&doi, |msg| emit(sink, msg))?;
+                write_doi_resolution(&staging.join("doi_resolution.json"), &resolution)?;
+                Ok(Produced {
+                    options: Some(json!({
+                        "source_urls": [format!("https://api.crossref.org/works/{id}")],
+                        "resolved_targets": resolution.resolved_targets,
+                    })),
+                    release: None,
+                })
+            },
+        )?;
+        if options.dry_run && provenance.action != "project" {
+            return Ok(FetchResult {
+                items: vec![provenance],
+                summary: None,
+                failed: 0,
+            });
         }
-
+        let resolution = read_doi_resolution(&resolution_path)?;
         let counts = resolution
             .extracted
             .counts()
@@ -1799,7 +1879,7 @@ impl<
             ),
         );
 
-        let mut items = Vec::new();
+        let mut items = vec![provenance];
         for spec in resolved_specifiers {
             if matches!(spec, DatasetSpecifier::Doi(_)) {
                 continue;

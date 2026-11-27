@@ -74,9 +74,21 @@ impl Lockfile {
         if !path.exists() {
             return Ok(Self::default());
         }
-        let content =
-            std::fs::read_to_string(path).map_err(|err| KiraError::Filesystem(err.to_string()))?;
-        serde_json::from_str(&content).map_err(|err| KiraError::ConfigParse(err.to_string()))
+        Self::load_required(path)
+    }
+
+    pub fn load_required(path: &Path) -> Result<Self, KiraError> {
+        let content = std::fs::read_to_string(path)
+            .map_err(|err| KiraError::VerifyFailed(format!("{}: {err}", path.display())))?;
+        let lock: Self = serde_json::from_str(&content)
+            .map_err(|err| KiraError::ConfigParse(err.to_string()))?;
+        if lock.schema_version != LOCKFILE_VERSION {
+            return Err(KiraError::ConfigParse(format!(
+                "unsupported lockfile schema version {}",
+                lock.schema_version
+            )));
+        }
+        Ok(lock)
     }
 
     pub fn save(&self, path: &Path) -> Result<(), KiraError> {

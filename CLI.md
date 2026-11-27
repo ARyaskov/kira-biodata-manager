@@ -18,7 +18,7 @@ All commands are for the `kira-bm` binary.
 ## fetch
 
 ```
-kira-bm fetch [SPECIFIER] [--config PATH] [--format <fmt>] [--paired] [--samples] [--force] [--no-cache] [--dry-run] [--non-interactive]
+kira-bm fetch [SPECIFIER] [--config PATH] [--format <fmt>] [--paired] [--samples] [--force] [--no-cache] [--dry-run] [--locked] [--offline] [--non-interactive]
 ```
 
 Notes:
@@ -30,6 +30,8 @@ Notes:
 - `--samples` makes `expression` download per-sample supplementary files in addition to series-level ones.
 - `--no-cache` writes only to the project store.
 - `--force` re-downloads even if cache/project already has the dataset.
+- `--locked` requires a matching `kira-bm.lock` entry and checks the SHA-256 before placement.
+- `--offline` uses the project store and cache without fetching from a registry. Combine it with `--locked` to restore the same bytes from a populated cache.
 - `--dry-run` reports what would happen without touching the stores.
 
 ### Supported specifiers

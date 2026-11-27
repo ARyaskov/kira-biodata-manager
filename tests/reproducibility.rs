@@ -168,3 +168,57 @@ fn hardlink_or_copy_between_cache_and_project() {
     Store::copy_file_atomic(&src, &dst).unwrap();
     assert_eq!(std::fs::read(dst.as_std_path()).unwrap(), b"data_1LYZ\n");
 }
+
+#[test]
+fn locked_offline_cli_restores_only_matching_bytes() {
+    use std::process::Command;
+
+    let temp = tempfile::tempdir().unwrap();
+    let project = temp.path().join("project");
+    let cache = temp.path().join("cache");
+    let source = cache.join("proteins/1LYZ/1LYZ.cif");
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+    let command = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_kira-bm"))
+            .current_dir(&project)
+            .env("KIRA_BM_CACHE_DIR", &cache)
+            .env("KIRA_BM_LINK_MODE", "copy")
+            .arg("--non-interactive")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    assert!(!command(&["verify"]).status.success());
+    let lock_path = project.join("kira-bm.lock");
+    std::fs::write(&source, b"data_original\n").unwrap();
+    let mut lock = Lockfile::default();
+    lock.upsert(LockEntry {
+        dataset_type: "protein".into(),
+        id: "1LYZ".into(),
+        source: "rcsb".into(),
+        format: Some("cif".into()),
+        release: None,
+        kind: LockKind::File,
+        algorithm: "sha256".into(),
+        digest: kira_biodata_manager::hashing::sha256_file(&source).unwrap(),
+        resolved_path: ".kira-bm/proteins/1LYZ/1LYZ.cif".into(),
+        size_bytes: None,
+        recorded_at: String::new(),
+        source_urls: vec![],
+        options: None,
+    });
+    lock.save(&lock_path).unwrap();
+    let expected_lock = std::fs::read(&lock_path).unwrap();
+    let args = ["fetch", "protein:1LYZ", "--locked", "--offline"];
+    assert!(command(&args).status.success());
+    let restored = project.join(".kira-bm/proteins/1LYZ/1LYZ.cif");
+    assert_eq!(std::fs::read(&restored).unwrap(), b"data_original\n");
+    assert!(command(&["verify"]).status.success());
+
+    std::fs::write(&source, b"data_wrong\n").unwrap();
+    std::fs::write(&restored, b"data_previous\n").unwrap();
+    assert!(!command(&args).status.success());
+    assert_eq!(std::fs::read(&restored).unwrap(), b"data_previous\n");
+    assert_eq!(std::fs::read(&lock_path).unwrap(), expected_lock);
+}
