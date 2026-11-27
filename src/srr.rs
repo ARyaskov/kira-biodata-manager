@@ -250,6 +250,36 @@ fn fastq_stem(name: &str) -> &str {
     stem
 }
 
+/// Rejects layouts that the single-pair output format cannot represent.
+pub(crate) fn checked_fastq_layout(files: &[PathBuf]) -> Result<FastqLayout, KiraError> {
+    let layout = classify_fastq(files);
+    let outputs = if layout.is_paired() {
+        2 + usize::from(layout.unpaired.is_some())
+    } else {
+        usize::from(layout.single.is_some())
+    };
+    if outputs == 0 || outputs != files.len() {
+        return Err(KiraError::SrrConversion(format!(
+            "cannot represent all {} FASTQ files as a single run layout",
+            files.len()
+        )));
+    }
+    if layout.is_paired() {
+        let pair_prefix = |path: &Path| -> Option<String> {
+            let stem = fastq_stem(path.file_name()?.to_str()?);
+            Some(stem.rsplit_once('_')?.0.to_owned())
+        };
+        if pair_prefix(layout.read1.as_ref().unwrap())
+            != pair_prefix(layout.read2.as_ref().unwrap())
+        {
+            return Err(KiraError::SrrConversion(
+                "FASTQ mates have different filename prefixes".to_string(),
+            ));
+        }
+    }
+    Ok(layout)
+}
+
 /// Sorts files into mate 1 / mate 2 / single / unpaired by the `_1`, `_2`
 /// suffix convention shared by `fasterq-dump --split-3` and ENA.
 pub fn classify_fastq(files: &[PathBuf]) -> FastqLayout {
@@ -280,4 +310,19 @@ pub fn classify_fastq(files: &[PathBuf]) -> FastqLayout {
             .or_else(|| layout.read2.take());
     }
     layout
+}
+
+#[cfg(test)]
+mod layout_tests {
+    use super::*;
+
+    #[test]
+    fn rejects_more_files_than_the_normalized_layout_can_hold() {
+        let files = ["lane1_1.fq", "lane1_2.fq", "lane2_1.fq", "lane2_2.fq"].map(PathBuf::from);
+        assert!(checked_fastq_layout(&files).is_err());
+        let mismatched = ["lane1_1.fq", "lane2_2.fq"].map(PathBuf::from);
+        assert!(checked_fastq_layout(&mismatched).is_err());
+        let split3 = ["run_1.fq", "run_2.fq", "run.fq"].map(PathBuf::from);
+        assert!(checked_fastq_layout(&split3).unwrap().is_paired());
+    }
 }

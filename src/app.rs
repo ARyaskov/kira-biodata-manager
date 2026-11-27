@@ -33,7 +33,7 @@ use crate::providers::ena::EnaClient;
 use crate::providers::ensembl::EnsemblClient;
 use crate::providers::pfam::PfamClient;
 use crate::rcsb::{RcsbClient, RcsbMetadata};
-use crate::srr::{FastqLayout, SrrClient, ToolInfo, classify_fastq};
+use crate::srr::{FastqLayout, SrrClient, ToolInfo, checked_fastq_layout};
 use crate::store::{Metadata, Store, atomic_rename_dir};
 use crate::uniprot::UniprotClient;
 use crate::utils::download_jobs;
@@ -264,7 +264,7 @@ struct Produced {
 fn options_match(stored: Option<&Value>, requested: Option<&Value>) -> bool {
     match (stored, requested) {
         (_, None) => true,
-        (None, Some(_)) => true,
+        (None, Some(_)) => false,
         (Some(s), Some(r)) => match (s.as_object(), r.as_object()) {
             (Some(so), Some(ro)) => ro.iter().all(|(k, v)| so.get(k) == Some(v)),
             _ => s == r,
@@ -1257,7 +1257,7 @@ impl<
             kind: TargetKind::Dir,
             project_target: self.store.project_srr_dir(&id),
             cache_target: self.store.cache_srr_dir(&id),
-            request_options: None,
+            request_options: paired_hint.then(|| json!({ "paired": true })),
             required_suffix: Some(format!(".{format}.gz")),
         };
         self.materialize(placement, options, sink, |staging| {
@@ -1301,7 +1301,7 @@ impl<
             }
 
             emit(sink, "phase=Verify; validating package");
-            let layout = classify_fastq(&raw_files);
+            let layout = checked_fastq_layout(&raw_files)?;
             if paired_hint && !layout.is_paired() {
                 return Err(KiraError::SrrConversion(format!(
                     "{id} was requested as paired-end but only a single FASTQ was produced"
