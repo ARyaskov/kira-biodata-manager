@@ -32,7 +32,6 @@ pub trait NcbiClient: Send + Sync {
 #[derive(Clone)]
 pub struct NcbiHttpClient {
     client: Client,
-    base_url: String,
 }
 
 /// `NCBI_API_KEY` when set and non-empty.
@@ -83,10 +82,7 @@ impl NcbiHttpClient {
             .build()
             .map_err(|err| KiraError::NcbiHttp(err.to_string()))?;
 
-        Ok(Self {
-            client,
-            base_url: "https://api.ncbi.nlm.nih.gov/datasets/v2".to_string(),
-        })
+        Ok(Self { client })
     }
 }
 
@@ -116,13 +112,7 @@ impl NcbiClient for NcbiHttpClient {
         include: &[String],
         destination: &Path,
     ) -> Result<DownloadInfo, KiraError> {
-        let include_params = map_genome_include(include)?;
-        let url = format!(
-            "{}/genome/accession/{}/download",
-            self.base_url,
-            accession.as_str()
-        );
-        let url = append_query_multi(&url, "include_annotation_type", &include_params);
+        let url = genome_package_url(accession, include)?;
         download_file(&self.client, &url, destination, &DownloadOptions::default()).map_err(
             |err| match err {
                 KiraError::Download(msg) => KiraError::NcbiHttp(msg),
@@ -133,6 +123,19 @@ impl NcbiClient for NcbiHttpClient {
             is_zip: looks_like_zip(destination),
         })
     }
+}
+
+pub(crate) fn genome_package_url(
+    accession: &GenomeAccession,
+    include: &[String],
+) -> Result<String, KiraError> {
+    let url =
+        format!("https://api.ncbi.nlm.nih.gov/datasets/v2/genome/accession/{accession}/download");
+    Ok(append_query_multi(
+        &url,
+        "include_annotation_type",
+        &map_genome_include(include)?,
+    ))
 }
 
 pub fn map_genome_include(include: &[String]) -> Result<Vec<String>, KiraError> {

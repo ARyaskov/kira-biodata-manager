@@ -44,7 +44,7 @@ impl GeoHttpClient {
         Ok(Self { client })
     }
 
-    fn soft_url(accession: &GeoSeriesAccession) -> String {
+    pub(crate) fn soft_url(accession: &GeoSeriesAccession) -> String {
         let prefix = geo_series_prefix(accession);
         format!(
             "https://ftp.ncbi.nlm.nih.gov/geo/series/{prefix}/{acc}/soft/{acc}_family.soft.gz",

@@ -1293,6 +1293,7 @@ impl<
             Ok(Produced {
                 options: Some(json!({
                     "md5_verified_files": md5.as_ref().map(|r| r.verified),
+                    "source_urls": [crate::ncbi::genome_package_url(&accession, &include)?],
                 })),
                 release: accession.version().map(|v| v.to_string()),
             })
@@ -1334,12 +1335,14 @@ impl<
             // 1. ENA mirrors most runs as fastq.gz with MD5 sums: no SRA
             //    Toolkit needed. 2. Fall back to prefetch + fasterq-dump.
             let mut source = "sra-toolkit";
+            let mut source_urls = Vec::new();
             let mut raw_files: Vec<PathBuf> = Vec::new();
             if let Some(ena) = &self.ena {
                 emit(sink, "ena.request");
                 match ena.list_fastq(&id) {
                     Ok(report) if !report.files.is_empty() => {
-                        raw_files = ena.download_fastq(&id, work.as_std_path())?;
+                        raw_files = ena.download_report(&id, &report, work.as_std_path())?;
+                        source_urls = report.files.into_iter().map(|file| file.url).collect();
                         source = "ena";
                     }
                     Ok(_) => emit(
@@ -1354,6 +1357,8 @@ impl<
             }
             if raw_files.is_empty() {
                 emit(sink, "ncbi.request");
+                source = "sra-toolkit";
+                source_urls = vec![format!("https://www.ncbi.nlm.nih.gov/sra/{id}")];
                 raw_files = self
                     .srr
                     .download_fastq(&id, paired_hint, work.as_std_path())?;
@@ -1388,7 +1393,9 @@ impl<
             };
             write_json(staging.join("metadata.json").as_std_path(), &metadata)?;
             Ok(Produced {
-                options: Some(json!({ "paired": paired, "source": source })),
+                options: Some(
+                    json!({ "paired": paired, "source": source, "source_urls": source_urls }),
+                ),
                 release: None,
             })
         })
@@ -1430,7 +1437,13 @@ impl<
                 .and_then(|v| v.as_u64())
                 .map(|v| v.to_string());
             Ok(Produced {
-                options: Some(json!({ "isoform": id.is_isoform() })),
+                options: Some(json!({
+                    "isoform": id.is_isoform(),
+                    "source_urls": [
+                        crate::uniprot::UniprotHttpClient::metadata_url(&id),
+                        crate::uniprot::UniprotHttpClient::fasta_url(&id),
+                    ],
+                })),
                 release: version,
             })
         })
@@ -1533,8 +1546,10 @@ impl<
                 downloaded_at: iso_timestamp(),
             };
             write_json(metadata_dir.join("metadata.json").as_std_path(), &meta)?;
+            let mut source_urls = vec![crate::geo::GeoHttpClient::soft_url(&accession)];
+            source_urls.extend(urls.iter().map(|url| crate::geo::GeoHttpClient::normalize_url(url)));
             Ok(Produced {
-                options: Some(json!({ "samples_included": samples_included, "n_files": meta.files.len(), "source_urls": urls })),
+                options: Some(json!({ "samples_included": samples_included, "n_files": meta.files.len(), "source_urls": source_urls })),
                 release: None,
             })
         })
@@ -1679,6 +1694,9 @@ impl<
                 });
             }
             let mut files = Vec::new();
+            let mut source_urls = vec![crate::providers::alphafold::AlphafoldHttpClient::api_url(
+                &id,
+            )];
             for model in &models {
                 for (url, ext) in [
                     (&model.cif_url, "cif"),
@@ -1689,6 +1707,7 @@ impl<
                     let name = format!("{}-model_v{}.{ext}", model.model_entity_id, model.version);
                     client.download(url, dir.join(&name).as_std_path())?;
                     files.push(name);
+                    source_urls.push(url.to_owned());
                 }
             }
             let version = models.iter().map(|m| m.version).max().unwrap_or(0);
@@ -1704,7 +1723,7 @@ impl<
                 }),
             )?;
             Ok(Produced {
-                options: Some(json!({ "fragments": models.len() })),
+                options: Some(json!({ "fragments": models.len(), "source_urls": source_urls })),
                 release: Some(format!("v{version}")),
             })
         })
@@ -1804,8 +1823,14 @@ impl<
         self.materialize(placement, options, sink, |dir| {
             emit(sink, "pfam.request");
             let files = client.download_entry(id.as_str(), dir.as_std_path())?;
+            let mut source_urls = vec![crate::providers::pfam::PfamHttpClient::entry_url(
+                id.as_str(),
+            )];
+            if files.iter().any(|name| name.ends_with(".hmm.gz")) {
+                source_urls.push(crate::providers::pfam::PfamHttpClient::hmm_url(id.as_str()));
+            }
             Ok(Produced {
-                options: Some(json!({ "files": files })),
+                options: Some(json!({ "files": files, "source_urls": source_urls })),
                 release: None,
             })
         })

@@ -123,11 +123,11 @@ impl UniprotHttpClient {
 
     /// Entry JSON is keyed by the canonical accession; isoform suffixes
     /// (`P69905-2`) only exist for the FASTA endpoint.
-    fn metadata_url(id: &UniprotId) -> String {
+    pub(crate) fn metadata_url(id: &UniprotId) -> String {
         format!("https://rest.uniprot.org/uniprotkb/{}.json", id.base())
     }
 
-    fn fasta_url(id: &UniprotId) -> String {
+    pub(crate) fn fasta_url(id: &UniprotId) -> String {
         format!("https://rest.uniprot.org/uniprotkb/{}.fasta", id.as_str())
     }
 }

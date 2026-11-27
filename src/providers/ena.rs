@@ -21,6 +21,15 @@ pub trait EnaClient: Send + Sync {
     /// Downloads every FASTQ of the run (verified with ENA's MD5 and size).
     fn download_fastq(&self, id: &SrrId, destination_dir: &Path)
     -> Result<Vec<PathBuf>, KiraError>;
+
+    fn download_report(
+        &self,
+        id: &SrrId,
+        _report: &EnaRunReport,
+        destination_dir: &Path,
+    ) -> Result<Vec<PathBuf>, KiraError> {
+        self.download_fastq(id, destination_dir)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -151,9 +160,18 @@ impl EnaClient for EnaHttpClient {
         id: &SrrId,
         destination_dir: &Path,
     ) -> Result<Vec<PathBuf>, KiraError> {
+        let report = self.list_fastq(id)?;
+        self.download_report(id, &report, destination_dir)
+    }
+
+    fn download_report(
+        &self,
+        id: &SrrId,
+        report: &EnaRunReport,
+        destination_dir: &Path,
+    ) -> Result<Vec<PathBuf>, KiraError> {
         std::fs::create_dir_all(destination_dir)
             .map_err(|err| KiraError::Filesystem(err.to_string()))?;
-        let report = self.list_fastq(id)?;
         if report.files.is_empty() {
             return Err(KiraError::Provider {
                 provider: PROVIDER.to_string(),

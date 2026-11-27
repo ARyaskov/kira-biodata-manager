@@ -49,11 +49,11 @@ impl PfamHttpClient {
         Ok(Self { client })
     }
 
-    fn entry_url(pfam_id: &str) -> String {
+    pub(crate) fn entry_url(pfam_id: &str) -> String {
         format!("{INTERPRO_API}/entry/pfam/{pfam_id}?format=json")
     }
 
-    fn hmm_url(pfam_id: &str) -> String {
+    pub(crate) fn hmm_url(pfam_id: &str) -> String {
         format!("{INTERPRO_WWWAPI}/entry/pfam/{pfam_id}?annotation=hmm")
     }
 }
