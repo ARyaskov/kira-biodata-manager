@@ -28,6 +28,7 @@
 - Keys are `type:id` or `type:id:format` for datasets that exist in several formats (protein, srr).
 - `resolved_path` is relative to the project directory (the one containing `.kira-bm/`), with `/` separators.
 - `release` is the upstream version when the provider exposes one.
+- `source_urls` records the registry locations for newly downloaded artifacts.
 - Directory digests exclude kira-bm's own `metadata.json` files and `.kira-*` markers.
 
 ## metadata/<type>/<id>[.<format>].json
@@ -75,8 +76,10 @@ Generated during `doi:<DOI>` resolution. Stored at:
 ## srr metadata.json
 
 ```
-.kira-bm/srr/<RUN>/metadata.json
+.kira-bm/srr/<RUN>.<format>/metadata.json
 ```
+
+Earlier versions used `srr/<RUN>/` for a single representation of each run.
 
 - `registry` — `ena` or `sra-toolkit` (where the reads came from).
 - `format` — `fastq` or `fasta`.

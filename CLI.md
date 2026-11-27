@@ -160,7 +160,7 @@ kira-bm convert --from cif --to pdb <IN> <OUT>
 
 - `stats` streams the file (constant memory), recognises `.fa .fasta .fna .faa .ffn .frn .fas .fsa` and
   `.fq .fastq`, and reports Q20/Q30 for FASTQ.
-- `region` uses a samtools `.fai` index when present next to an uncompressed FASTA.
+- `region` uses a samtools `.fai` index for plain FASTA and `.fai` plus `.gzi` for BGZF-compressed FASTA.
 - `convert` handles MODEL/ENDMDL, altLoc, insertion codes and charges; entries that cannot be represented
   in the fixed-width PDB format (multi-character chains, long residue names, >99 999 atoms) are rejected
   instead of being truncated.
