@@ -68,6 +68,11 @@ enum Commands {
         about = "Export manifest / Snakefile / Nextflow samplesheet / citations / Dockerfile"
     )]
     Export(ExportArgs),
+    #[command(about = "Transfer locked datasets to another cache")]
+    Bundle {
+        #[command(subcommand)]
+        action: BundleAction,
+    },
     #[command(about = "Remove project datasets not present in kira-bm.json")]
     Prune,
     #[command(about = "Garbage collect cache to a size limit (least recently used first)")]
@@ -146,6 +151,18 @@ enum ExportTarget {
     Bibtex,
     Ris,
     Dockerfile,
+}
+
+#[derive(Subcommand)]
+enum BundleAction {
+    #[command(about = "Create a portable directory bundle")]
+    Export {
+        output: std::path::PathBuf,
+        #[arg(long = "key")]
+        keys: Vec<String>,
+    },
+    #[command(about = "Verify a bundle and install its artifacts in the shared cache")]
+    Import { input: std::path::PathBuf },
 }
 
 #[derive(Args)]
@@ -289,6 +306,19 @@ fn run() -> miette::Result<()> {
         Some(Commands::Region(args)) => run_region(args),
         Some(Commands::Convert(args)) => run_convert(args),
         Some(Commands::Export(args)) => run_export(store, args),
+        Some(Commands::Bundle { action }) => {
+            use kira_biodata_manager::bundle;
+            let report = match action {
+                BundleAction::Export { output, keys } => bundle::export(&store, &output, &keys),
+                BundleAction::Import { input } => bundle::import(&store, &input),
+            }
+            .into_diagnostic()?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).into_diagnostic()?
+            );
+            Ok(())
+        }
         Some(Commands::Prune) => run_prune(store),
         Some(Commands::Gc(args)) => run_gc(store, args),
         Some(Commands::Settings(args)) => run_settings(args),

@@ -187,3 +187,18 @@ Mirrors are applied to every download.
 ## tools install-sra
 
 Prints official SRA Toolkit install instructions (only needed for runs ENA does not mirror).
+
+## bundle
+
+```bash
+kira-bm bundle export study-data [--key protein:1LYZ:cif]
+kira-bm bundle import study-data
+```
+
+An export contains a v1 `kira-bm.lock` and the locked files under `artifacts/`.
+Repeat `--key` to select exact lock keys. With no keys, the bundle contains
+all entries. Import verifies the files before installing them in the cache
+and rejects a conflicting cached artifact.
+
+Copy `study-data/kira-bm.lock` into the destination project and run
+`kira-bm fetch --locked --offline` to restore the project from that cache.

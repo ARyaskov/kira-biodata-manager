@@ -1,5 +1,6 @@
 pub mod app;
 pub mod bio;
+pub mod bundle;
 pub mod config;
 pub mod doctor;
 pub mod domain;
