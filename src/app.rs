@@ -1,6 +1,8 @@
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
+use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -51,6 +53,26 @@ pub struct FetchOptions {
     /// `expression:` also downloads per-sample supplementary files
     /// (series-level files only by default).
     pub geo_samples: bool,
+}
+
+struct FetchState {
+    lock: Lockfile,
+    publications: Vec<crate::publication::Publication>,
+    changed: bool,
+}
+
+#[derive(Clone)]
+struct FetchContext<'a> {
+    options: FetchOptions,
+    state: &'a RefCell<FetchState>,
+}
+
+impl Deref for FetchContext<'_> {
+    type Target = FetchOptions;
+
+    fn deref(&self) -> &Self::Target {
+        &self.options
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -405,24 +427,42 @@ impl<
         let _project_guard = if options.dry_run {
             None
         } else {
-            let guard = self.store.lock_project()?;
-            self.store.ensure_project_root()?;
-            if !options.locked {
-                crate::publication::recover(
-                    &self.store,
-                    &Lockfile::project_path(self.store.project_root()),
-                )?;
-            }
-            self.store.cleanup_stale_temp();
-            Some(guard)
+            Some(self.store.lock_project()?)
         };
-        if options.locked {
-            Lockfile::load_required(&Lockfile::project_path(self.store.project_root()))?;
+        let lock_path = Lockfile::project_path(self.store.project_root());
+        let lock = if options.locked {
+            Lockfile::load_required(&lock_path)?
+        } else if options.dry_run {
+            Lockfile::default()
+        } else {
+            crate::publication::recover(&self.store, &lock_path)?
+        };
+        if !options.dry_run {
+            self.store.ensure_project_root()?;
+            self.store.cleanup_stale_temp();
         }
-        let mut result = self.fetch_inner(specifier, config, overrides, options.clone(), sink)?;
+        let state = RefCell::new(FetchState {
+            lock,
+            publications: Vec::new(),
+            changed: false,
+        });
+        let persist = !options.dry_run && !options.locked;
+        let context = FetchContext {
+            options,
+            state: &state,
+        };
+        let mut result = self.fetch_inner(specifier, config, overrides, context, sink)?;
         result.failed = result.items.iter().filter(|i| i.error.is_some()).count();
-        if !options.dry_run && !options.locked {
-            self.update_lockfile(&result.items, sink)?;
+        if persist {
+            let mut state = state.into_inner();
+            self.update_lockfile(&result.items, &mut state)?;
+            if state.changed {
+                state.lock.save(&lock_path)?;
+                emit(sink, format!("lockfile updated: {}", lock_path.display()));
+            }
+            for publication in state.publications {
+                publication.clear()?;
+            }
         }
         Ok(result)
     }
@@ -432,7 +472,7 @@ impl<
         specifier: Option<DatasetSpecifier>,
         config: Option<&ResolvedConfig>,
         overrides: FetchOverrides,
-        options: FetchOptions,
+        options: FetchContext<'_>,
         sink: &dyn ProgressSink,
     ) -> Result<FetchResult, KiraError> {
         if let Some(DatasetSpecifier::Doi(doi)) = &specifier {
@@ -479,12 +519,12 @@ impl<
 
     fn restore_from_lock(
         &self,
-        options: &FetchOptions,
+        options: &FetchContext<'_>,
         sink: &dyn ProgressSink,
     ) -> Result<FetchResult, KiraError> {
-        let lock = Lockfile::load_required(&Lockfile::project_path(self.store.project_root()))?;
-        let mut items = Vec::with_capacity(lock.entries.len());
-        for entry in lock.entries.values() {
+        let state = options.state.borrow();
+        let mut items = Vec::with_capacity(state.lock.entries.len());
+        for entry in state.lock.entries.values() {
             let result = (|| {
                 let mut request = request_from_lock_entry(entry)?;
                 if let DatasetSpecifier::Doi(doi) = &request.specifier {
@@ -492,7 +532,7 @@ impl<
                 }
                 let mut options = options.clone();
                 let recorded = entry.options.as_ref();
-                options.geo_samples = recorded
+                options.options.geo_samples = recorded
                     .and_then(|data| data.get("samples"))
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
@@ -518,7 +558,7 @@ impl<
         &self,
         mut request: DatasetRequest,
         overrides: &FetchOverrides,
-        options: &FetchOptions,
+        options: &FetchContext<'_>,
         sink: &dyn ProgressSink,
     ) -> FetchItemResult {
         request.protein_format = overrides.protein_format.unwrap_or(request.protein_format);
@@ -568,15 +608,9 @@ impl<
     fn update_lockfile(
         &self,
         items: &[FetchItemResult],
-        sink: &dyn ProgressSink,
+        state: &mut FetchState,
     ) -> Result<(), KiraError> {
-        if items.is_empty() {
-            return Ok(());
-        }
-        let lock_path = Lockfile::project_path(self.store.project_root());
-        let project_dir = Lockfile::project_dir(self.store.project_root());
-        let mut lock = Lockfile::load(&lock_path)?;
-        let mut changed = false;
+        let lock = &mut state.lock;
         for item in items {
             if item.error.is_some() || item.action != "project" {
                 continue;
@@ -588,10 +622,7 @@ impl<
             if !std_path.exists() {
                 continue;
             }
-            let rel = Store::relativize(
-                Utf8Path::from_path(&project_dir).unwrap_or(self.store.project_dir()),
-                Utf8Path::new(path),
-            );
+            let rel = Store::relativize(self.store.project_dir(), Utf8Path::new(path));
             // Unchanged datasets keep their entry: re-hashing gigabytes on
             // every run is what made `kira-bm fetch` slow.
             if let Some(existing) = lock.get(&item.dataset_type, &item.id, item.format.as_deref())
@@ -636,11 +667,7 @@ impl<
                     .collect(),
                 options: item.options.clone(),
             });
-            changed = true;
-        }
-        if changed {
-            lock.save(&lock_path)?;
-            emit(sink, format!("lockfile updated: {}", lock_path.display()));
+            state.changed = true;
         }
         Ok(())
     }
@@ -938,13 +965,14 @@ impl<
         p: &Placement,
         opts: Option<Value>,
         publication: Option<crate::publication::Publication>,
+        context: &FetchContext<'_>,
     ) -> Result<(), KiraError> {
         if let Some(publication) = publication {
-            let path = Lockfile::project_path(self.store.project_root());
-            let mut lock = Lockfile::load(&path)?;
-            publication.commit(&self.store, &mut lock)?;
-            lock.save(&path)?;
-            publication.clear(&self.store)
+            let mut state = context.state.borrow_mut();
+            publication.commit(&self.store, &mut state.lock)?;
+            state.changed = true;
+            state.publications.push(publication);
+            Ok(())
         } else {
             self.write_store_metadata(p, self.store.project_root(), &p.project_target, opts)
         }
@@ -953,7 +981,7 @@ impl<
     fn materialize<F>(
         &self,
         p: Placement,
-        options: &FetchOptions,
+        options: &FetchContext<'_>,
         sink: &dyn ProgressSink,
         produce: F,
     ) -> Result<FetchItemResult, KiraError>
@@ -968,14 +996,12 @@ impl<
         } else {
             (None, None)
         };
-        let lock = options
-            .locked
-            .then(|| Lockfile::load_required(&Lockfile::project_path(self.store.project_root())))
-            .transpose()?;
+        let lock = options.locked.then(|| options.state.borrow());
         let expected = lock
             .as_ref()
             .map(|lock| {
-                lock.get(p.dataset_type, &p.id, p.format.as_deref())
+                lock.lock
+                    .get(p.dataset_type, &p.id, p.format.as_deref())
                     .ok_or_else(|| {
                         KiraError::VerifyFailed(format!(
                             "{} is absent from the lockfile",
@@ -1092,7 +1118,7 @@ impl<
             let publication =
                 self.prepare_publication(&p, opts.clone(), &p.cache_target, options.locked)?;
             Self::place(p.kind, &p.cache_target, &p.project_target)?;
-            self.finish_publication(&p, opts.clone(), publication)?;
+            self.finish_publication(&p, opts.clone(), publication, options)?;
             Store::touch_last_used(cache_dir_of(&p).as_std_path());
             let mut item = item_result(&p, "cache", true, true);
             item.release = opts
@@ -1175,7 +1201,7 @@ impl<
                 }
             }
         }
-        self.finish_publication(&p, all_options.clone(), publication)?;
+        self.finish_publication(&p, all_options.clone(), publication, options)?;
 
         let mut cached = false;
         if !options.no_cache {
@@ -1202,7 +1228,7 @@ impl<
         &self,
         id: ProteinId,
         format: ProteinFormat,
-        options: &FetchOptions,
+        options: &FetchContext<'_>,
         sink: &dyn ProgressSink,
     ) -> Result<FetchItemResult, KiraError> {
         let placement = Placement {
@@ -1258,7 +1284,7 @@ impl<
         &self,
         accession: GenomeAccession,
         include: Vec<String>,
-        options: &FetchOptions,
+        options: &FetchContext<'_>,
         sink: &dyn ProgressSink,
     ) -> Result<FetchItemResult, KiraError> {
         let include = normalize_include(include);
@@ -1322,7 +1348,7 @@ impl<
         id: SrrId,
         format: SrrFormat,
         paired_hint: bool,
-        options: &FetchOptions,
+        options: &FetchContext<'_>,
         sink: &dyn ProgressSink,
     ) -> Result<FetchItemResult, KiraError> {
         let placement = Placement {
@@ -1421,7 +1447,7 @@ impl<
     fn fetch_uniprot(
         &self,
         id: UniprotId,
-        options: &FetchOptions,
+        options: &FetchContext<'_>,
         sink: &dyn ProgressSink,
     ) -> Result<FetchItemResult, KiraError> {
         let placement = Placement {
@@ -1470,7 +1496,7 @@ impl<
         &self,
         accession: GeoSeriesAccession,
         tenx: bool,
-        options: &FetchOptions,
+        options: &FetchContext<'_>,
         sink: &dyn ProgressSink,
     ) -> Result<FetchItemResult, KiraError> {
         let (dataset_type, project_target, cache_target) = if tenx {
@@ -1575,7 +1601,7 @@ impl<
     fn fetch_knowledge(
         &self,
         spec: DatasetSpecifier,
-        options: &FetchOptions,
+        options: &FetchContext<'_>,
         sink: &dyn ProgressSink,
     ) -> Result<FetchItemResult, KiraError> {
         let name = spec.id();
@@ -1683,7 +1709,7 @@ impl<
     fn fetch_alphafold(
         &self,
         id: UniprotId,
-        options: &FetchOptions,
+        options: &FetchContext<'_>,
         sink: &dyn ProgressSink,
     ) -> Result<FetchItemResult, KiraError> {
         let client = self.alphafold.as_ref().ok_or_else(|| KiraError::Provider {
@@ -1749,7 +1775,7 @@ impl<
     fn fetch_ensembl(
         &self,
         spec: crate::domain::EnsemblSpecies,
-        options: &FetchOptions,
+        options: &FetchContext<'_>,
         sink: &dyn ProgressSink,
     ) -> Result<FetchItemResult, KiraError> {
         let client = self.ensembl.as_ref().ok_or_else(|| KiraError::Provider {
@@ -1834,7 +1860,7 @@ impl<
     fn fetch_pfam(
         &self,
         id: crate::domain::PfamId,
-        options: &FetchOptions,
+        options: &FetchContext<'_>,
         sink: &dyn ProgressSink,
     ) -> Result<FetchItemResult, KiraError> {
         let client = self.pfam.as_ref().ok_or_else(|| KiraError::Provider {
@@ -1871,7 +1897,7 @@ impl<
     fn materialize_doi(
         &self,
         doi: &Doi,
-        options: &FetchOptions,
+        options: &FetchContext<'_>,
         sink: &dyn ProgressSink,
     ) -> Result<FetchItemResult, KiraError> {
         emit(sink, format!("phase=Resolve; doi {}", doi.as_str()));
@@ -1920,7 +1946,7 @@ impl<
         &self,
         doi: Doi,
         overrides: FetchOverrides,
-        options: FetchOptions,
+        options: FetchContext<'_>,
         sink: &dyn ProgressSink,
     ) -> Result<FetchResult, KiraError> {
         let provenance = self.materialize_doi(&doi, &options, sink)?;

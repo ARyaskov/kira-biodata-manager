@@ -13,9 +13,9 @@ This document describes the internal data flow for major operations in kira-bm.
 4. Otherwise download into a staging directory inside `.kira-bm/`, move it atomically into place,
    write metadata, then link into the cache (unless `--no-cache`) -> `download`.
 5. Before publishing an artifact, write a recovery record containing its SHA-256 and metadata.
-   Publish the files, metadata, and lockfile entry, then remove the recovery record.
-   The next fetch reconciles interrupted publications. Unchanged datasets keep their existing
-   lock entry without re-hashing during ordinary fetches.
+   Publish the files and metadata, then save the accumulated lockfile entries once per batch
+   before removing the recovery records. The next fetch reconciles interrupted publications.
+   Unchanged datasets keep their existing lock entry without re-hashing during ordinary fetches.
 
 Every download goes through one layer: mirrors from settings, retries with backoff and
 `Retry-After`, HTTP range resume, `Content-Length`/`Content-Range` and optional MD5 verification.

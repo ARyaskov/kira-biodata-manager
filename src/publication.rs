@@ -15,6 +15,8 @@ use crate::store::{Metadata, Store};
 pub(crate) struct Publication {
     metadata: Metadata,
     entry: LockEntry,
+    #[serde(skip)]
+    record: Option<Utf8PathBuf>,
 }
 
 impl Publication {
@@ -64,9 +66,21 @@ impl Publication {
             source_urls,
             options,
         };
-        let publication = Self { metadata, entry };
+        let directory = directory(store);
+        std::fs::create_dir_all(&directory).map_err(filesystem)?;
+        let reservation = tempfile::Builder::new()
+            .prefix("publication-")
+            .tempfile_in(&directory)
+            .map_err(filesystem)?;
+        let record = Utf8PathBuf::from_path_buf(reservation.path().with_extension("json"))
+            .map_err(|_| filesystem("non-UTF-8 publication path"))?;
+        let publication = Self {
+            metadata,
+            entry,
+            record: Some(record.clone()),
+        };
         let data = serde_json::to_vec(&publication).map_err(filesystem)?;
-        Store::write_bytes_atomic(&publication.record_path(store), &data)?;
+        Store::write_bytes_atomic(&record, &data)?;
         Ok(publication)
     }
 
@@ -82,14 +96,11 @@ impl Publication {
         Ok(())
     }
 
-    pub(crate) fn clear(&self, store: &Store) -> Result<(), KiraError> {
-        std::fs::remove_file(self.record_path(store)).map_err(filesystem)
-    }
-
-    fn record_path(&self, store: &Store) -> Utf8PathBuf {
-        let entry = &self.entry;
-        let key = Lockfile::key(&entry.dataset_type, &entry.id, entry.format.as_deref());
-        directory(store).join(format!("{}.json", crate::utils::encode_component(&key)))
+    pub(crate) fn clear(&self) -> Result<(), KiraError> {
+        if let Some(record) = &self.record {
+            std::fs::remove_file(record).map_err(filesystem)?;
+        }
+        Ok(())
     }
 }
 
@@ -97,14 +108,13 @@ fn directory(store: &Store) -> Utf8PathBuf {
     store.project_root().join(".pending-publications")
 }
 
-pub(crate) fn recover(store: &Store, lock_path: &Path) -> Result<(), KiraError> {
+pub(crate) fn recover(store: &Store, lock_path: &Path) -> Result<Lockfile, KiraError> {
     let mut lock = Lockfile::load(lock_path)?;
     let directory = directory(store);
     if !directory.exists() {
-        return Ok(());
+        return Ok(lock);
     }
     let mut records = Vec::new();
-    let mut changed = false;
     for file in std::fs::read_dir(directory).map_err(filesystem)? {
         let path = file.map_err(filesystem)?.path();
         if path.extension().is_none_or(|extension| extension != "json") {
@@ -112,6 +122,11 @@ pub(crate) fn recover(store: &Store, lock_path: &Path) -> Result<(), KiraError> 
         }
         let bytes = std::fs::read(&path).map_err(filesystem)?;
         let pending: Publication = serde_json::from_slice(&bytes).map_err(filesystem)?;
+        records.push((path, pending));
+    }
+    records.sort_by(|(_, left), (_, right)| left.entry.recorded_at.cmp(&right.entry.recorded_at));
+    let mut changed = false;
+    for (_, pending) in &records {
         let target = Lockfile::resolve_entry_path(store.project_root(), &pending.entry);
         if !target
             .strip_prefix(store.project_root())
@@ -135,15 +150,14 @@ pub(crate) fn recover(store: &Store, lock_path: &Path) -> Result<(), KiraError> 
             pending.commit(store, &mut lock)?;
             changed = true;
         }
-        records.push(path);
     }
     if changed {
         lock.save(lock_path)?;
     }
-    for record in records {
+    for (record, _) in records {
         std::fs::remove_file(record).map_err(filesystem)?;
     }
-    Ok(())
+    Ok(lock)
 }
 
 fn filesystem(err: impl std::fmt::Display) -> KiraError {
