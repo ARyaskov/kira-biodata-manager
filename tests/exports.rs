@@ -14,7 +14,7 @@ fn cli_exports_workflow_inputs_and_explicit_sample_mapping() {
         ("SRR124", vec!["reads_1.fastq.gz", "reads_2.fastq.gz"]),
         ("SRR125", vec!["reads.fastq.gz"]),
     ] {
-        let path = format!("srr/{id}");
+        let path = format!("srr/{id}.fastq");
         let run = store.project_root().join(&path);
         fs::create_dir_all(&run).unwrap();
         for file in files {
@@ -81,14 +81,14 @@ fn cli_exports_workflow_inputs_and_explicit_sample_mapping() {
 }
 
 #[test]
-fn cli_exports_legacy_geo_metadata_for_two_10x_readers() {
+fn cli_exports_both_cell_ranger_matrix_layouts() {
     use std::io::Read;
 
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let series = root.join(".kira-bm/expression10x/GSE123");
     fs::create_dir_all(series.join("metadata")).unwrap();
-    let mut paths = Vec::new();
+    let mut bundles = Vec::new();
     for (sample, features) in [("sample_a", "genes.tsv"), ("sample_b", "features.tsv")] {
         for (name, body) in [
             (
@@ -100,12 +100,17 @@ fn cli_exports_legacy_geo_metadata_for_two_10x_readers() {
         ] {
             let path = format!("{sample}_{name}");
             fs::write(series.join(&path), body).unwrap();
-            paths.push(path);
         }
+        bundles.push(serde_json::json!({
+            "sample": sample,
+            "matrix": format!("{sample}_matrix.mtx"),
+            "barcodes": format!("{sample}_barcodes.tsv"),
+            "features": format!("{sample}_{features}"),
+        }));
     }
     fs::write(
         series.join("metadata/metadata.json"),
-        serde_json::to_vec(&serde_json::json!({ "files": paths })).unwrap(),
+        serde_json::to_vec(&serde_json::json!({ "bundles": bundles })).unwrap(),
     )
     .unwrap();
     let output = Command::new(env!("CARGO_BIN_EXE_kira-bm"))

@@ -78,14 +78,6 @@ impl Publication {
             entry.format.as_deref(),
         );
         Store::write_metadata(&metadata_path, &self.metadata)?;
-        if entry.dataset_type == "srr" {
-            lock.entries.retain(|_, previous| {
-                previous.dataset_type != entry.dataset_type
-                    || previous.id != entry.id
-                    || previous.resolved_path != entry.resolved_path
-                    || previous.format == entry.format
-            });
-        }
         lock.upsert(entry.clone());
         Ok(())
     }

@@ -27,3 +27,16 @@ fn lockfile_roundtrip() {
     let entry = &loaded.entries["protein:1LYZ:cif"];
     assert_eq!(entry.digest, "deadbeef");
 }
+
+#[test]
+fn lockfile_accepts_only_v1() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("kira-bm.lock");
+    Lockfile::default().save(&path).unwrap();
+    assert_eq!(Lockfile::load_required(&path).unwrap().schema_version, 1);
+    let content = std::fs::read_to_string(&path)
+        .unwrap()
+        .replace("\"schema_version\": 1", "\"schema_version\": 2");
+    std::fs::write(&path, content).unwrap();
+    assert!(Lockfile::load_required(&path).is_err());
+}

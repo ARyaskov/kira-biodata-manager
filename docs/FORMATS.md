@@ -2,6 +2,8 @@
 
 ## kira-bm.lock
 
+The supported on-disk schema version is 1.
+
 ```json
 {
   "schema_version": 1,
@@ -25,7 +27,8 @@
 }
 ```
 
-- Keys are `type:id` or `type:id:format` for datasets that exist in several formats (protein, srr).
+- Keys are `type:id` or `type:id:format` for variants (protein, SRR and NCBI genome packages).
+  Genome formats are `include-<sha256>`, derived from the normalized `include` list.
 - `resolved_path` is relative to the project directory (the one containing `.kira-bm/`), with `/` separators.
 - `release` is the upstream version when the provider exposes one.
 - `source_urls` records the registry locations for newly downloaded artifacts.
@@ -41,7 +44,7 @@
   "format": null,
   "downloaded_at": "…",
   "tool": "kira-bm/0.2.0",
-  "resolved_path": "genomes/GCF_000005845.2",
+  "resolved_path": "genomes/GCF_000005845.2.include-<sha256>",
   "options": { "include": ["genome", "gff3", "protein", "seq-report"], "md5_verified_files": 6, "release": "2" }
 }
 ```
@@ -78,8 +81,6 @@ Generated during `doi:<DOI>` resolution. Stored at:
 ```
 .kira-bm/srr/<RUN>.<format>/metadata.json
 ```
-
-Earlier versions used `srr/<RUN>/` for a single representation of each run.
 
 - `registry` — `ena` or `sra-toolkit` (where the reads came from).
 - `format` — `fastq` or `fasta`.

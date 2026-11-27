@@ -328,36 +328,21 @@ pub fn export_10x(
     accession: &crate::domain::GeoSeriesAccession,
     output: &Path,
 ) -> Result<ExportArtifact, KiraError> {
-    use crate::app::{TenxBundle, detect_10x_bundles};
+    use crate::app::TenxBundle;
     use std::io::BufReader;
     use std::path::Component;
 
     #[derive(Deserialize)]
     struct Metadata {
-        #[serde(default)]
         bundles: Vec<TenxBundle>,
-        #[serde(default)]
-        files: Vec<String>,
     }
 
     let root = store.project_expression10x_dir(accession);
     let open = |err: std::io::Error| KiraError::Filesystem(err.to_string());
-    let mut metadata: Metadata = serde_json::from_reader(BufReader::new(
+    let metadata: Metadata = serde_json::from_reader(BufReader::new(
         std::fs::File::open(root.join("metadata/metadata.json")).map_err(open)?,
     ))
     .map_err(|err| KiraError::ConfigParse(err.to_string()))?;
-    // Stores created before bundle metadata recorded only the flat file list.
-    if metadata.bundles.is_empty() {
-        let urls: Vec<_> = metadata
-            .files
-            .iter()
-            .map(|file| format!("file:///suppl/{file}"))
-            .collect();
-        metadata.bundles = detect_10x_bundles(&urls)
-            .iter()
-            .map(TenxBundle::from_urls)
-            .collect::<Result<_, _>>()?;
-    }
     if metadata.bundles.is_empty() {
         return Err(KiraError::DatasetNotFound(accession.as_str().to_owned()));
     }

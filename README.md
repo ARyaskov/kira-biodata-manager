@@ -218,7 +218,7 @@ Project store (`./.kira-bm/`) and global cache share the same layout:
 
 ```
 proteins/<ID>/<ID>.<ext>            + metadata.json, metadata.raw.json
-genomes/<ACCESSION>/...             (NCBI Datasets archive, md5-verified)
+genomes/<ACCESSION>.include-<SHA256>/...             (NCBI Datasets archive, md5-verified)
 srr/<RUN>/reads.fastq.gz            or reads_1.fastq.gz, reads_2.fastq.gz[, reads_unpaired.fastq.gz]
 srr/<RUN>/metadata.json
 uniprot/<ACCESSION>/<ACCESSION>.fasta, metadata.json, raw.json

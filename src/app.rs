@@ -592,17 +592,6 @@ impl<
                 Utf8Path::from_path(&project_dir).unwrap_or(self.store.project_dir()),
                 Utf8Path::new(path),
             );
-            // Earlier versions could leave multiple SRR entries pointing to the same path.
-            if item.dataset_type == "srr" {
-                let previous_count = lock.entries.len();
-                lock.entries.retain(|_, previous| {
-                    previous.dataset_type != item.dataset_type
-                        || previous.id != item.id
-                        || previous.resolved_path != rel
-                        || previous.format == item.format
-                });
-                changed |= previous_count != lock.entries.len();
-            }
             // Unchanged datasets keep their entry: re-hashing gigabytes on
             // every run is what made `kira-bm fetch` slow.
             if let Some(existing) = lock.get(&item.dataset_type, &item.id, item.format.as_deref())
@@ -963,7 +952,7 @@ impl<
 
     fn materialize<F>(
         &self,
-        mut p: Placement,
+        p: Placement,
         options: &FetchOptions,
         sink: &dyn ProgressSink,
         produce: F,
@@ -995,27 +984,6 @@ impl<
                     })
             })
             .transpose()?;
-        if p.dataset_type == "srr" {
-            let legacy_project = p.project_target.with_file_name(&p.id);
-            let locked_legacy = expected.is_some_and(|entry| {
-                Lockfile::resolve_entry_path(self.store.project_root(), entry)
-                    == legacy_project.as_std_path()
-            });
-            if locked_legacy
-                || (expected.is_none()
-                    && !p.project_target.exists()
-                    && has_file_with_suffix(&legacy_project, p.required_suffix.as_deref()))
-            {
-                p.project_target = legacy_project;
-            }
-            let legacy_cache = p.cache_target.with_file_name(&p.id);
-            if !options.no_cache
-                && !p.cache_target.exists()
-                && has_file_with_suffix(&legacy_cache, p.required_suffix.as_deref())
-            {
-                p.cache_target = legacy_cache;
-            }
-        }
         if let Some(entry) = expected
             && Lockfile::resolve_entry_path(self.store.project_root(), entry)
                 != p.project_target.as_std_path()

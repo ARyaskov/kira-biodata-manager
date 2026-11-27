@@ -85,34 +85,8 @@ impl Index {
             std::fs::create_dir_all(parent)
                 .map_err(|err| KiraError::Filesystem(err.to_string()))?;
         }
-        let mut conn =
-            Connection::open(&path).map_err(|err| KiraError::Filesystem(err.to_string()))?;
-        let tx = conn
-            .transaction()
-            .map_err(|err| KiraError::Filesystem(err.to_string()))?;
-        let old_schema: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('datasets') WHERE name='format' AND pk=0)",
-            [],
-            |row| row.get(0),
-        ).map_err(|err| KiraError::Filesystem(err.to_string()))?;
-        if old_schema {
-            tx.execute_batch(
-                "DROP INDEX IF EXISTS idx_datasets_organism;
-                 DROP INDEX IF EXISTS idx_datasets_name;
-                 DROP INDEX IF EXISTS idx_datasets_source;
-                 ALTER TABLE datasets RENAME TO datasets_v1;",
-            )
-            .map_err(|err| KiraError::Filesystem(err.to_string()))?;
-        }
-        tx.execute_batch(SCHEMA_SQL)
-            .map_err(|err| KiraError::Filesystem(err.to_string()))?;
-        if old_schema {
-            tx.execute_batch(
-                "INSERT INTO datasets SELECT dataset_type,id,source,coalesce(format,''),resolved_path,downloaded_at,tool,organism,name,extra_json FROM datasets_v1;
-                 DROP TABLE datasets_v1;",
-            ).map_err(|err| KiraError::Filesystem(err.to_string()))?;
-        }
-        tx.commit()
+        let conn = Connection::open(&path).map_err(|err| KiraError::Filesystem(err.to_string()))?;
+        conn.execute_batch(SCHEMA_SQL)
             .map_err(|err| KiraError::Filesystem(err.to_string()))?;
         Ok(Self { conn })
     }
@@ -126,7 +100,7 @@ impl Index {
     }
 
     pub fn index_path(store: &Store) -> std::path::PathBuf {
-        store.project_root().as_std_path().join("index.db")
+        store.project_root().as_std_path().join("index-v1.db")
     }
 
     pub fn rebuild(&mut self, store: &Store) -> Result<IndexReport, KiraError> {
