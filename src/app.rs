@@ -1294,14 +1294,23 @@ impl<
         sink: &dyn ProgressSink,
     ) -> Result<FetchItemResult, KiraError> {
         let include = normalize_include(include);
+        let package_url = crate::ncbi::genome_package_url(&accession, &include)?;
+        let variant = crate::config::genome_include_variant(&include);
+        let leaf = format!("{accession}.{variant}");
         let placement = Placement {
             dataset_type: "genome",
             id: accession.as_str().to_string(),
-            format: None,
+            format: Some(variant),
             source: "ncbi",
             kind: TargetKind::Dir,
-            project_target: self.store.project_genome_dir(&accession),
-            cache_target: self.store.cache_genome_dir(&accession),
+            project_target: self
+                .store
+                .project_genome_dir(&accession)
+                .with_file_name(&leaf),
+            cache_target: self
+                .store
+                .cache_genome_dir(&accession)
+                .with_file_name(&leaf),
             request_options: Some(json!({ "include": include })),
             required_suffix: None,
         };
@@ -1333,7 +1342,7 @@ impl<
             Ok(Produced {
                 options: Some(json!({
                     "md5_verified_files": md5.as_ref().map(|r| r.verified),
-                    "source_urls": [crate::ncbi::genome_package_url(&accession, &include)?],
+                    "source_urls": [package_url],
                 })),
                 release: accession.version().map(|v| v.to_string()),
             })

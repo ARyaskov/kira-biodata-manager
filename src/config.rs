@@ -202,6 +202,11 @@ impl DatasetRequest {
         match self.specifier {
             DatasetSpecifier::Protein(_) => Some(self.protein_format.to_string()),
             DatasetSpecifier::Srr(_) => Some(self.srr_format.to_string()),
+            DatasetSpecifier::Genome(_) => Some(genome_include_variant(&normalize_include(
+                self.genome_include
+                    .clone()
+                    .unwrap_or_else(default_genome_include),
+            ))),
             _ => None,
         }
     }
@@ -419,4 +424,12 @@ pub fn normalize_include(mut include: Vec<String>) -> Vec<String> {
     include.sort();
     include.dedup();
     include
+}
+
+/// Artifact format identifier for a normalized NCBI include set.
+pub(crate) fn genome_include_variant(include: &[String]) -> String {
+    format!(
+        "include-{}",
+        crate::hashing::sha256_bytes(include.join("\0").as_bytes())
+    )
 }

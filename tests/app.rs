@@ -34,9 +34,17 @@ impl NcbiClient for MockNcbi {
     fn download_genome(
         &self,
         _accession: &GenomeAccession,
-        _include: &[String],
-        _destination: &Path,
+        include: &[String],
+        destination: &Path,
     ) -> Result<DownloadInfo, KiraError> {
+        use std::io::Write;
+        let mut zip = zip::ZipWriter::new(std::fs::File::create(destination).unwrap());
+        for item in include {
+            zip.start_file(item, zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zip.write_all(item.as_bytes()).unwrap();
+        }
+        zip.finish().unwrap();
         Ok(DownloadInfo { is_zip: true })
     }
 }
@@ -216,4 +224,53 @@ fn info_returns_not_found_for_missing() {
     let id: ProteinId = "9XYZ".parse().unwrap();
     let result = app.info(DatasetSpecifier::Protein(id), &JsonOutput);
     assert!(matches!(result, Err(KiraError::DatasetNotFound(_))));
+}
+
+#[test]
+fn genome_include_variants_coexist_and_prune_independently() {
+    use kira_biodata_manager::config::{Config, ConfigLoader};
+    use kira_biodata_manager::lock::Lockfile;
+
+    let (_temp, store) = temp_store();
+    let app = make_app(store.clone());
+    let config = |items: &str| {
+        ConfigLoader::resolve_config(serde_json::from_str::<Config>(items).unwrap()).unwrap()
+    };
+    let both = config(
+        r#"{"genomes":[
+        {"accession":"GCF_000005845.2","include":["genome"]},
+        {"accession":"GCF_000005845.2","include":["gff3","genome"]},
+        {"accession":"GCF_000005845.2","include":["genome","GFF3"]}
+    ]}"#,
+    );
+    let result = app
+        .fetch(
+            None,
+            Some(&both),
+            FetchOverrides::default(),
+            FetchOptions::default(),
+            &JsonOutput,
+        )
+        .unwrap();
+    assert_eq!(result.failed, 0);
+    let paths: Vec<_> = result
+        .items
+        .iter()
+        .map(|item| Path::new(item.project_path.as_deref().unwrap()))
+        .collect();
+    assert_ne!(paths[0], paths[1]);
+    assert_eq!(paths[1], paths[2]);
+    assert_eq!(result.items[2].action, "project");
+    assert!(paths[1].join("gff3").is_file());
+    let single = config(r#"{"genomes":[{"accession":"GCF_000005845.2","include":["genome"]}]}"#);
+    kira_biodata_manager::ops::prune_project(&store, &single).unwrap();
+    assert!(paths[0].join("genome").is_file());
+    assert!(!paths[1].exists());
+    assert_eq!(
+        Lockfile::load(&Lockfile::project_path(store.project_root()))
+            .unwrap()
+            .entries
+            .len(),
+        1
+    );
 }
