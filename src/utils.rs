@@ -7,7 +7,9 @@ use std::time::Duration;
 use md5::{Digest as _, Md5};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::blocking::{Client, RequestBuilder, Response};
-use reqwest::header::{CONTENT_LENGTH, CONTENT_RANGE, RANGE, RETRY_AFTER};
+use reqwest::header::{
+    ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, ETAG, IF_RANGE, RANGE, RETRY_AFTER,
+};
 use url::Url;
 
 use crate::error::KiraError;
@@ -160,14 +162,12 @@ fn content_length(response: &Response) -> Option<u64> {
         .and_then(|v| v.trim().parse::<u64>().ok())
 }
 
-/// Total size advertised by `Content-Range: bytes a-b/total`.
-fn content_range_total(response: &Response) -> Option<u64> {
-    response
-        .headers()
-        .get(CONTENT_RANGE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.rsplit('/').next())
-        .and_then(|v| v.trim().parse::<u64>().ok())
+fn content_range(response: &Response) -> Option<(u64, u64, u64)> {
+    let range = response.headers().get(CONTENT_RANGE)?.to_str().ok()?;
+    let (span, total) = range.strip_prefix("bytes ")?.split_once('/')?;
+    let (start, end) = span.split_once('-')?;
+    let (start, end, total) = (start.parse().ok()?, end.parse().ok()?, total.parse().ok()?);
+    (start <= end && end < total).then_some((start, end, total))
 }
 
 /// Downloads `url` to `destination` atomically (via a `.kira-part` file).
@@ -188,14 +188,22 @@ pub fn download_file(
     }
     let part = part_path(destination);
     let mut attempt = 0usize;
-    let mut resumed = false;
-    let mut expected_total: Option<u64> = options.expected_size;
+    let mut validator = None;
+    let mut representation_size = None;
 
     loop {
-        let resume_from = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-        let mut request = client.get(&url);
-        if resume_from > 0 {
-            request = request.header(RANGE, format!("bytes={resume_from}-"));
+        let resume_from = if validator.is_some() {
+            std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0)
+        } else {
+            0
+        };
+        let mut request = client.get(&url).header(ACCEPT_ENCODING, "identity");
+        if let Some(etag) = &validator
+            && resume_from > 0
+        {
+            request = request
+                .header(RANGE, format!("bytes={resume_from}-"))
+                .header(IF_RANGE, etag);
         }
         let response = match request.send() {
             Ok(r) => r,
@@ -221,24 +229,53 @@ pub fn download_file(
         if status == 416 {
             // Range not satisfiable: the partial file is stale, start over.
             let _ = std::fs::remove_file(&part);
+            validator = None;
+            representation_size = None;
             if attempt + 1 < MAX_ATTEMPTS {
                 attempt += 1;
                 continue;
             }
             return Err(KiraError::Download(format!("{url}: HTTP 416")));
         }
-        if !(200..300).contains(&status) {
+        if !matches!(status, 200 | 206) {
             return Err(KiraError::Download(format!("{url}: HTTP {status}")));
         }
 
-        let append = status == 206 && resume_from > 0;
-        if append {
-            resumed = true;
-            if let Some(total) = content_range_total(&response) {
-                expected_total = Some(total);
-            }
-        } else if let Some(len) = content_length(&response) {
-            expected_total = Some(len);
+        let length = content_length(&response);
+        let response_validator = response.headers().get(ETAG).filter(|etag| {
+            let bytes = etag.as_bytes();
+            bytes.len() >= 2 && bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"'
+        });
+        let append = status == 206;
+        let (expected_total, expected_body) = if append {
+            let Some((start, end, total)) =
+                content_range(&response).filter(|(start, end, total)| {
+                    resume_from > 0
+                        && *start == resume_from
+                        && response
+                            .headers()
+                            .get(ETAG)
+                            .is_none_or(|etag| Some(etag) == validator.as_ref())
+                        && representation_size.is_none_or(|size| size == *total)
+                        && length.is_none_or(|length| length == end - start + 1)
+                })
+            else {
+                return Err(KiraError::Integrity(format!(
+                    "{url}: invalid resumed response"
+                )));
+            };
+            (Some(total), Some(end - start + 1))
+        } else {
+            validator = response_validator.cloned();
+            (length, length)
+        };
+        representation_size = expected_total;
+        if let (Some(expected), Some(actual)) = (options.expected_size, expected_total)
+            && expected != actual
+        {
+            return Err(KiraError::Integrity(format!(
+                "{url}: provider expected {expected} bytes, HTTP advertised {actual}"
+            )));
         }
 
         let file = OpenOptions::new()
@@ -254,7 +291,13 @@ pub fn download_file(
         let flushed = std::io::Write::flush(&mut writer);
         drop(writer);
         match (copied, flushed) {
-            (Ok(_), Ok(())) => {}
+            (Ok(bytes), Ok(())) => {
+                if expected_body.is_some_and(|expected| expected != bytes) {
+                    return Err(KiraError::Integrity(format!(
+                        "{url}: response body length mismatch"
+                    )));
+                }
+            }
             (Err(err), _) | (_, Err(err)) => {
                 if attempt + 1 < MAX_ATTEMPTS {
                     thread::sleep(backoff_delay(attempt, None));
@@ -268,7 +311,7 @@ pub fn download_file(
         let size = std::fs::metadata(&part)
             .map(|m| m.len())
             .map_err(|err| KiraError::Filesystem(err.to_string()))?;
-        if let Some(total) = expected_total
+        if let Some(total) = options.expected_size.or(expected_total)
             && size != total
         {
             if size < total && attempt + 1 < MAX_ATTEMPTS {
@@ -295,17 +338,13 @@ pub fn download_file(
             None
         };
 
-        if destination.exists() {
-            std::fs::remove_file(destination)
-                .map_err(|err| KiraError::Filesystem(err.to_string()))?;
-        }
         std::fs::rename(&part, destination)
             .map_err(|err| KiraError::Filesystem(err.to_string()))?;
         return Ok(DownloadReport {
             url,
             bytes: size,
             md5,
-            resumed,
+            resumed: append,
         });
     }
 }
