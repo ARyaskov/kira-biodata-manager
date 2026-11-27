@@ -1809,7 +1809,7 @@ impl<
                 fasta.as_std_path(),
             )?;
             client.download_gtf(spec.species(), &info, spec.release(), gtf.as_std_path())?;
-            use crate::providers::ensembl::{FastaVariant, missing_annotated_sequence};
+            use crate::providers::ensembl::{FastaVariant, gtf_assembly_accession, missing_annotated_sequence};
             let mut missing = missing_annotated_sequence(fasta.as_std_path(), gtf.as_std_path())?;
             if missing.is_some() && variant == FastaVariant::PrimaryAssembly {
                 client.download_toplevel(spec.species(), &info, spec.release(), fasta.as_std_path())?;
@@ -1822,6 +1822,8 @@ impl<
                     message: format!("annotation sequence {sequence} is absent from the reference FASTA"),
                 });
             }
+            let assembly_accession = gtf_assembly_accession(gtf.as_std_path())?
+                .or(info.assembly_accession);
             let source_urls = [
                 crate::providers::ensembl::fasta_url(spec.species(), &info.assembly, spec.release(), variant),
                 crate::providers::ensembl::gtf_url(spec.species(), &info.assembly, spec.release()),
@@ -1835,7 +1837,7 @@ impl<
                     "release": spec.release(),
                     "assembly": info.assembly,
                     "assembly_name": info.assembly_name,
-                    "assembly_accession": info.assembly_accession,
+                    "assembly_accession": assembly_accession,
                     "display_name": info.display_name,
                     "taxon_id": info.taxon_id,
                     "fasta_variant": variant.as_str(),
@@ -1845,7 +1847,7 @@ impl<
             )?;
             Ok(Produced {
                 options: Some(
-                    json!({ "assembly": info.assembly, "fasta_variant": variant.as_str(), "source_urls": source_urls }),
+                    json!({ "assembly": info.assembly, "assembly_accession": assembly_accession, "fasta_variant": variant.as_str(), "source_urls": source_urls }),
                 ),
                 release: Some(spec.release().to_string()),
             })

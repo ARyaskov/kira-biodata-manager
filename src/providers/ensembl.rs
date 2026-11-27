@@ -317,6 +317,26 @@ impl EnsemblClient for EnsemblHttpClient {
     }
 }
 
+pub(crate) fn gtf_assembly_accession(gtf: &Path) -> Result<Option<String>, KiraError> {
+    let mut reader = crate::bio::open_text_reader(gtf)?;
+    let mut line = String::new();
+    while reader
+        .read_line(&mut line)
+        .map_err(|err| KiraError::Filesystem(err.to_string()))?
+        != 0
+    {
+        if let Some(value) = line.strip_prefix("#!genome-build-accession") {
+            let accession = value.trim().trim_start_matches("NCBI:");
+            return Ok((!accession.is_empty()).then(|| accession.to_owned()));
+        }
+        if !line.starts_with('#') && !line.trim().is_empty() {
+            break;
+        }
+        line.clear();
+    }
+    Ok(None)
+}
+
 /// GTF identifiers are matched exactly against the first token of each FASTA header.
 pub(crate) fn missing_annotated_sequence(
     fasta: &Path,
@@ -367,9 +387,13 @@ mod release_tests {
         std::fs::write(&fasta, b">1 description\nACGT\n>2\nAGCT\n").unwrap();
         std::fs::write(
             &gtf,
-            b"# comment\n1\tsource\tgene\t1\t4\t.\t+\t.\tgene_id \"g\";\n",
+            b"#!genome-build-accession NCBI:GCA_000000001.1\n1\tsource\tgene\t1\t4\t.\t+\t.\tgene_id \"g\";\n",
         )
         .unwrap();
+        assert_eq!(
+            gtf_assembly_accession(&gtf).unwrap().as_deref(),
+            Some("GCA_000000001.1"),
+        );
         assert!(missing_annotated_sequence(&fasta, &gtf).unwrap().is_none());
         std::fs::write(&gtf, b"chr1\tsource\tgene\t1\t4\t.\t+\t.\tgene_id \"g\";\n").unwrap();
         assert_eq!(
