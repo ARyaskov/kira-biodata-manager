@@ -37,6 +37,7 @@ pub enum VerifyStatus {
 
 pub fn verify_project(store: &Store) -> Result<VerifyReport, KiraError> {
     let lock_path = Lockfile::project_path(store.project_root());
+    let _guard = store.lock_project()?;
     let lock = Lockfile::load_required(&lock_path)?;
     let entries: Vec<_> = lock.entries.values().cloned().collect();
     let project_root = store.project_root();

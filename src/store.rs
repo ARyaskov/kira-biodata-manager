@@ -481,10 +481,8 @@ impl Store {
     pub fn copy_dir_recursive(source: &Utf8Path, dest: &Utf8Path) -> Result<(), KiraError> {
         fs::create_dir_all(dest.as_std_path())
             .map_err(|err| KiraError::Filesystem(err.to_string()))?;
-        for entry in WalkDir::new(source.as_std_path())
-            .into_iter()
-            .filter_map(|e| e.ok())
-        {
+        for entry in WalkDir::new(source.as_std_path()) {
+            let entry = entry.map_err(|err| KiraError::Filesystem(err.to_string()))?;
             let path = entry.path();
             let relative = path.strip_prefix(source.as_std_path()).unwrap();
             if relative.as_os_str().is_empty() {
@@ -517,32 +515,25 @@ impl Store {
         let temp_path = Utf8PathBuf::from_path_buf(temp_dir.path().to_path_buf())
             .map_err(|_| KiraError::Filesystem("invalid temp dir".to_string()))?;
         Self::copy_dir_recursive(source, &temp_path)?;
-        let kept = temp_dir.keep();
-        atomic_rename_dir(kept.as_path(), dest.as_std_path())
+        atomic_rename_dir(temp_dir.path(), dest.as_std_path())
             .map_err(|err| KiraError::Filesystem(err.to_string()))?;
         Ok(())
     }
 
     pub fn copy_file_atomic(source: &Utf8Path, dest: &Utf8Path) -> Result<(), KiraError> {
-        let parent = dest
-            .parent()
-            .ok_or_else(|| KiraError::Filesystem("invalid destination path".to_string()))?;
-        fs::create_dir_all(parent.as_std_path())
+        Self::replace_file(source.as_std_path(), dest.as_std_path())
+    }
+
+    fn replace_file(source: &Path, dest: &Path) -> Result<(), KiraError> {
+        let parent = dest.parent().unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent).map_err(|err| KiraError::Filesystem(err.to_string()))?;
+        let staging = Builder::new()
+            .prefix(".kira-bm-tmp-")
+            .tempdir_in(parent)
             .map_err(|err| KiraError::Filesystem(err.to_string()))?;
-        let temp = parent.join(format!(
-            ".kira-bm-tmp-{}-{}",
-            std::process::id(),
-            dest.file_name().unwrap_or("file")
-        ));
-        let _ = fs::remove_file(temp.as_std_path());
-        Self::link_or_copy_file(source.as_std_path(), temp.as_std_path())?;
-        if dest.as_std_path().exists() {
-            fs::remove_file(dest.as_std_path())
-                .map_err(|err| KiraError::Filesystem(err.to_string()))?;
-        }
-        fs::rename(temp.as_std_path(), dest.as_std_path())
-            .map_err(|err| KiraError::Filesystem(err.to_string()))?;
-        Ok(())
+        let temp = staging.path().join("data");
+        Self::link_or_copy_file(source, &temp)?;
+        fs::rename(&temp, dest).map_err(|err| KiraError::Filesystem(err.to_string()))
     }
 
     /// Moves a file, falling back to copy+delete across filesystems.
@@ -550,15 +541,14 @@ impl Store {
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(|err| KiraError::Filesystem(err.to_string()))?;
         }
-        if dest.exists() {
-            fs::remove_file(dest).map_err(|err| KiraError::Filesystem(err.to_string()))?;
+        match fs::rename(source, dest) {
+            Ok(()) => Ok(()),
+            Err(err) if err.kind() == io::ErrorKind::CrossesDevices => {
+                Self::replace_file(source, dest)?;
+                fs::remove_file(source).map_err(|err| KiraError::Filesystem(err.to_string()))
+            }
+            Err(err) => Err(KiraError::Filesystem(err.to_string())),
         }
-        if fs::rename(source, dest).is_ok() {
-            return Ok(());
-        }
-        fs::copy(source, dest).map_err(|err| KiraError::Filesystem(err.to_string()))?;
-        fs::remove_file(source).map_err(|err| KiraError::Filesystem(err.to_string()))?;
-        Ok(())
     }
 
     /// All metadata records under `root/metadata`, sorted by (type, id, format),
@@ -608,6 +598,7 @@ pub fn atomic_rename_dir(from: &Path, to: &Path) -> io::Result<()> {
     if let Some(parent) = to.parent() {
         fs::create_dir_all(parent)?;
     }
+    recover_directory_backup(to)?;
     if !to.exists() {
         return fs::rename(from, to);
     }
@@ -625,18 +616,23 @@ pub fn atomic_rename_dir(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-fn backup_path(target: &Path) -> std::path::PathBuf {
+pub(crate) fn recover_directory_backup(target: &Path) -> io::Result<()> {
+    let backup = backup_path(target);
+    if backup.exists() {
+        if target.exists() {
+            fs::remove_dir_all(backup)?;
+        } else {
+            fs::rename(backup, target)?;
+        }
+    }
+    Ok(())
+}
+
+fn backup_path(target: &Path) -> PathBuf {
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = target
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| "_kira_target".to_string());
-    let pid = std::process::id();
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    parent.join(format!(".{file_name}.kira-bak.{pid}.{nanos}"))
+    let mut name = std::ffi::OsString::from(".kira-bak-");
+    name.push(target.file_name().unwrap_or_default());
+    parent.join(name)
 }
 
 fn write_file_atomic(path: &Path, content: &[u8]) -> Result<(), KiraError> {

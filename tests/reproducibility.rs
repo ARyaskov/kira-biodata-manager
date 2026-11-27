@@ -268,3 +268,53 @@ fn srr_variants_coexist_and_prune_removes_only_the_unrequested_format() {
     );
     assert!(!root.join(".kira-bm/srr/SRR123.fasta").exists());
 }
+
+#[test]
+fn fetch_recovers_project_metadata_and_lock_after_publication_was_interrupted() {
+    let (_temp, store) = temp_store();
+    let root = store.project_dir();
+    let relative = "proteins/1LYZ/1LYZ.cif";
+    let target = store.project_root().join(relative);
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    std::fs::write(&target, b"data_new\n").unwrap();
+    let journal = store.project_root().join(".pending-publications");
+    std::fs::create_dir_all(&journal).unwrap();
+    let entry = LockEntry {
+        dataset_type: "protein".into(),
+        id: "1LYZ".into(),
+        source: "rcsb".into(),
+        format: Some("cif".into()),
+        release: None,
+        kind: LockKind::File,
+        algorithm: "sha256".into(),
+        digest: kira_biodata_manager::hashing::sha256_file(target.as_std_path()).unwrap(),
+        resolved_path: format!(".kira-bm/{relative}"),
+        size_bytes: None,
+        recorded_at: String::new(),
+        source_urls: vec![],
+        options: None,
+    };
+    let record = serde_json::json!({
+        "entry": entry,
+        "metadata": {
+            "dataset_type": "protein", "id": "1LYZ", "source": "rcsb", "format": "cif",
+            "resolved_path": relative, "downloaded_at": "test", "tool": "test"
+        }
+    });
+    let pending = journal.join("pending.json");
+    std::fs::write(&pending, serde_json::to_vec(&record).unwrap()).unwrap();
+    let result = std::process::Command::new(env!("CARGO_BIN_EXE_kira-bm"))
+        .current_dir(root)
+        .env("KIRA_BM_CACHE_DIR", store.cache_root())
+        .args(["--non-interactive", "fetch", "protein:1LYZ", "--offline"])
+        .output()
+        .unwrap();
+    assert!(
+        result.status.success(),
+        "{}",
+        String::from_utf8_lossy(&result.stderr)
+    );
+    assert!(!pending.exists());
+    assert!(Store::find_metadata(store.project_root(), "protein", "1LYZ", Some("cif")).is_some());
+    assert_eq!(verify_project(&store).unwrap().verified, 1);
+}

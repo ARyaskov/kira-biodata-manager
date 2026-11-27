@@ -43,13 +43,14 @@ pub fn is_generated_file(name: &str) -> bool {
 /// separators) and per-file SHA-256, excluding [`is_generated_file`] entries.
 pub fn sha256_dir(root: &Path) -> Result<String, KiraError> {
     use walkdir::WalkDir;
-    let mut files: Vec<_> = WalkDir::new(root)
-        .into_iter()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_type().is_file())
-        .filter(|e| !e.file_name().to_str().is_some_and(is_generated_file))
-        .map(|e| e.into_path())
-        .collect();
+    let mut files = Vec::new();
+    for entry in WalkDir::new(root) {
+        let entry = entry.map_err(|err| KiraError::Filesystem(err.to_string()))?;
+        if entry.file_type().is_file() && !entry.file_name().to_str().is_some_and(is_generated_file)
+        {
+            files.push(entry.into_path());
+        }
+    }
     files.sort();
 
     let per_file: Vec<(String, String)> = files

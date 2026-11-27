@@ -407,6 +407,12 @@ impl<
         } else {
             let guard = self.store.lock_project()?;
             self.store.ensure_project_root()?;
+            if !options.locked {
+                crate::publication::recover(
+                    &self.store,
+                    &Lockfile::project_path(self.store.project_root()),
+                )?;
+            }
             self.store.cleanup_stale_temp();
             Some(guard)
         };
@@ -532,7 +538,7 @@ impl<
         let mut lock = Lockfile::load(&lock_path)?;
         let mut changed = false;
         for item in items {
-            if item.error.is_some() {
+            if item.error.is_some() || item.action != "project" {
                 continue;
             }
             let Some(path) = item.project_path.as_deref() else {
@@ -559,9 +565,7 @@ impl<
             }
             // Unchanged datasets keep their entry: re-hashing gigabytes on
             // every run is what made `kira-bm fetch` slow.
-            if item.action == "project"
-                && let Some(existing) =
-                    lock.get(&item.dataset_type, &item.id, item.format.as_deref())
+            if let Some(existing) = lock.get(&item.dataset_type, &item.id, item.format.as_deref())
                 && existing.resolved_path == rel
             {
                 continue;
@@ -880,6 +884,43 @@ impl<
     }
 
     /// The common project/cache/download flow shared by every dataset type.
+    fn prepare_publication(
+        &self,
+        p: &Placement,
+        opts: Option<Value>,
+        candidate: &Utf8Path,
+        locked: bool,
+    ) -> Result<Option<crate::publication::Publication>, KiraError> {
+        if locked {
+            return Ok(None);
+        }
+        let metadata = self.build_metadata(p, self.store.project_root(), &p.project_target, opts);
+        crate::publication::Publication::prepare(
+            &self.store,
+            metadata,
+            candidate,
+            &p.project_target,
+        )
+        .map(Some)
+    }
+
+    fn finish_publication(
+        &self,
+        p: &Placement,
+        opts: Option<Value>,
+        publication: Option<crate::publication::Publication>,
+    ) -> Result<(), KiraError> {
+        if let Some(publication) = publication {
+            let path = Lockfile::project_path(self.store.project_root());
+            let mut lock = Lockfile::load(&path)?;
+            publication.commit(&self.store, &mut lock)?;
+            lock.save(&path)?;
+            publication.clear(&self.store)
+        } else {
+            self.write_store_metadata(p, self.store.project_root(), &p.project_target, opts)
+        }
+    }
+
     fn materialize<F>(
         &self,
         mut p: Placement,
@@ -944,6 +985,14 @@ impl<
                 p.id
             )));
         }
+        if !options.dry_run && p.kind == TargetKind::Dir {
+            crate::store::recover_directory_backup(p.project_target.as_std_path())
+                .map_err(fs_err)?;
+            if !options.no_cache {
+                crate::store::recover_directory_backup(p.cache_target.as_std_path())
+                    .map_err(fs_err)?;
+            }
+        }
         let digest_matches = |path: &Utf8Path| {
             expected.is_none_or(|entry| {
                 crate::verify::artifact_digest(path.as_std_path(), entry)
@@ -1002,6 +1051,16 @@ impl<
         self.store.ensure_project_root()?;
         if project_exists {
             emit(sink, "phase=Store; already in project store");
+            if let Some(entry) = expected
+                && project_meta.is_none()
+            {
+                self.write_store_metadata(
+                    &p,
+                    self.store.project_root(),
+                    &p.project_target,
+                    entry.options.clone(),
+                )?;
+            }
             if cache_exists {
                 Store::touch_last_used(cache_dir_of(&p).as_std_path());
             }
@@ -1018,17 +1077,14 @@ impl<
 
         if cache_exists {
             emit(sink, "phase=Store; using cached dataset");
-            Self::place(p.kind, &p.cache_target, &p.project_target)?;
             let opts = cache_meta
                 .as_ref()
                 .and_then(|m| m.options.clone())
                 .or_else(|| expected.and_then(|entry| entry.options.clone()));
-            self.write_store_metadata(
-                &p,
-                self.store.project_root(),
-                &p.project_target,
-                opts.clone(),
-            )?;
+            let publication =
+                self.prepare_publication(&p, opts.clone(), &p.cache_target, options.locked)?;
+            Self::place(p.kind, &p.cache_target, &p.project_target)?;
+            self.finish_publication(&p, opts.clone(), publication)?;
             Store::touch_last_used(cache_dir_of(&p).as_std_path());
             let mut item = item_result(&p, "cache", true, true);
             item.release = opts
@@ -1085,6 +1141,8 @@ impl<
             all_options = merge_options(all_options, Some(json!({ "release": release })));
         }
 
+        let publication =
+            self.prepare_publication(&p, all_options.clone(), &staging, options.locked)?;
         emit(sink, "phase=Store; writing files");
         match p.kind {
             TargetKind::Dir => {
@@ -1109,12 +1167,7 @@ impl<
                 }
             }
         }
-        self.write_store_metadata(
-            &p,
-            self.store.project_root(),
-            &p.project_target,
-            all_options.clone(),
-        )?;
+        self.finish_publication(&p, all_options.clone(), publication)?;
 
         let mut cached = false;
         if !options.no_cache {

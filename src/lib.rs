@@ -15,6 +15,7 @@ pub mod ncbi;
 pub mod ops;
 pub mod output;
 pub mod providers;
+mod publication;
 pub mod rcsb;
 pub mod settings;
 pub mod srr;

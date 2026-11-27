@@ -4,23 +4,31 @@ This document describes the internal data flow for major operations in kira-bm.
 
 ## Common placement flow (every dataset type)
 
-1. Take the per-dataset cache lock (`<cache>/.locks/<type>-<id>.lock`) so concurrent processes
-   sharing the cache serialise on the same dataset; the project store is locked for the whole `fetch`.
+1. Lock the project for the entire fetch before cleaning its staging directories.
+   Fetches using the shared cache hold a shared cache guard and an exclusive per-dataset lock.
+   Garbage collection takes the exclusive cache guard.
 2. Project hit: the target exists and its metadata options match the request -> `project`.
 3. Cache hit: the cached copy exists and its options match -> hard-link (or copy) into the project,
    write project metadata, touch the cache "last used" marker -> `cache`.
 4. Otherwise download into a staging directory inside `.kira-bm/`, move it atomically into place,
    write metadata, then link into the cache (unless `--no-cache`) -> `download`.
-5. After the batch, `kira-bm.lock` is updated: new/changed datasets are hashed (SHA-256 of the file,
-   or of the sorted relative paths + per-file digests for directories, skipping generated
-   `metadata.json`); unchanged datasets keep their entry without re-hashing.
+5. Before publishing an artifact, write a recovery record containing its SHA-256 and metadata.
+   Publish the files, metadata, and lockfile entry, then remove the recovery record.
+   The next fetch reconciles interrupted publications. Unchanged datasets keep their existing
+   lock entry without re-hashing during ordinary fetches.
 
 Every download goes through one layer: mirrors from settings, retries with backoff and
 `Retry-After`, HTTP range resume, `Content-Length`/`Content-Range` and optional MD5 verification.
 
+Locked fetch checks candidate data against the project's existing lockfile before placement.
+With offline mode enabled, a missing or mismatching local copy fails without contacting a registry.
+
 ## SRR / ERR / DRR runs
 
 **Input:** `srr:<RUN>` (`--format fastq|fasta`, `--paired`)
+
+New runs are stored as `srr/<RUN>.<format>/`. Existing single-format directories
+are still recognised.
 
 **Steps:**
 1. Ask the ENA portal `filereport` for `fastq_ftp`, `fastq_md5`, `fastq_bytes`.

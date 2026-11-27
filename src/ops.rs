@@ -31,6 +31,8 @@ pub struct GcReport {
 /// resolved from one of its DOIs.
 pub fn prune_project(store: &Store, config: &ResolvedConfig) -> Result<PruneReport, KiraError> {
     let _guard = store.lock_project()?;
+    let lock_path = Lockfile::project_path(store.project_root());
+    crate::publication::recover(store, &lock_path)?;
     let metadata = Store::list_metadata(store.project_root())?;
     let (wanted, doi_targets) = build_wanted(store, config);
     let is_wanted = |meta: &crate::store::Metadata| {
@@ -86,7 +88,6 @@ pub fn prune_project(store: &Store, config: &ResolvedConfig) -> Result<PruneRepo
         }
     }
     if !removed.is_empty() {
-        let lock_path = Lockfile::project_path(store.project_root());
         let mut lock = Lockfile::load(&lock_path)?;
         for entry in &removed {
             lock.entries.remove(entry);
