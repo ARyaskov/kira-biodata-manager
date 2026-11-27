@@ -259,6 +259,11 @@ fn stats_fastq(mut reader: Box<dyn BufRead>, format: String) -> Result<SequenceS
                 "invalid FASTQ: truncated record".to_string(),
             ));
         }
+        if plus.first() != Some(&b'+') || seq.len() != qual.len() {
+            return Err(KiraError::SrrConversion(
+                "invalid FASTQ: expected '+' separator and one quality score per base".to_string(),
+            ));
+        }
         let len = acc.count_bases(&seq);
         acc.push_record(len);
         acc.count_quals(&qual);

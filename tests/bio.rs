@@ -164,3 +164,13 @@ fn cif_to_pdb_rejects_unrepresentable_chain() {
         kira_biodata_manager::error::KiraError::Conversion(_)
     ));
 }
+
+#[test]
+fn fastq_stats_rejects_malformed_records() {
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("reads.fq");
+    for record in ["@r\nAC\n-\nII\n", "@r\nAC\n+\nI\n"] {
+        fs::write(&path, record).unwrap();
+        assert!(bio::stats(&path).is_err());
+    }
+}
