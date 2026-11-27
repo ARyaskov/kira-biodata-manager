@@ -1762,13 +1762,26 @@ impl<
             let info = client.species_info_for_release(spec.species(), spec.release())?;
             let fasta = dir.join("genome.fa.gz");
             let gtf = dir.join("annotation.gtf.gz");
-            let variant = client.download_genome_fasta(
+            let mut variant = client.download_genome_fasta(
                 spec.species(),
                 &info,
                 spec.release(),
                 fasta.as_std_path(),
             )?;
             client.download_gtf(spec.species(), &info, spec.release(), gtf.as_std_path())?;
+            use crate::providers::ensembl::{FastaVariant, missing_annotated_sequence};
+            let mut missing = missing_annotated_sequence(fasta.as_std_path(), gtf.as_std_path())?;
+            if missing.is_some() && variant == FastaVariant::PrimaryAssembly {
+                client.download_toplevel(spec.species(), &info, spec.release(), fasta.as_std_path())?;
+                variant = FastaVariant::Toplevel;
+                missing = missing_annotated_sequence(fasta.as_std_path(), gtf.as_std_path())?;
+            }
+            if let Some(sequence) = missing {
+                return Err(KiraError::Provider {
+                    provider: "Ensembl".into(),
+                    message: format!("annotation sequence {sequence} is absent from the reference FASTA"),
+                });
+            }
             let source_urls = [
                 crate::providers::ensembl::fasta_url(spec.species(), &info.assembly, spec.release(), variant),
                 crate::providers::ensembl::gtf_url(spec.species(), &info.assembly, spec.release()),

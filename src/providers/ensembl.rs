@@ -50,6 +50,21 @@ pub trait EnsemblClient: Send + Sync {
         release: u32,
         destination: &Path,
     ) -> Result<FastaVariant, KiraError>;
+    fn download_toplevel(
+        &self,
+        species: &str,
+        info: &EnsemblSpecies,
+        release: u32,
+        destination: &Path,
+    ) -> Result<(), KiraError> {
+        match self.download_genome_fasta(species, info, release, destination)? {
+            FastaVariant::Toplevel => Ok(()),
+            FastaVariant::PrimaryAssembly => Err(KiraError::Provider {
+                provider: PROVIDER.to_owned(),
+                message: "provider cannot supply a toplevel reference".to_owned(),
+            }),
+        }
+    }
     fn download_gtf(
         &self,
         species: &str,
@@ -115,7 +130,13 @@ impl EnsemblHttpClient {
                 message: m,
             },
         )?;
-        Ok(response.status().is_success())
+        if response.status().is_success() {
+            Ok(true)
+        } else if response.status() == reqwest::StatusCode::NOT_FOUND {
+            Ok(false)
+        } else {
+            Err(provider_status_error(PROVIDER, response))
+        }
     }
 }
 
@@ -274,6 +295,17 @@ impl EnsemblClient for EnsemblHttpClient {
         Ok(FastaVariant::Toplevel)
     }
 
+    fn download_toplevel(
+        &self,
+        species: &str,
+        info: &EnsemblSpecies,
+        release: u32,
+        destination: &Path,
+    ) -> Result<(), KiraError> {
+        let url = fasta_url(species, &info.assembly, release, FastaVariant::Toplevel);
+        self.stream_to_file(&url, destination)
+    }
+
     fn download_gtf(
         &self,
         species: &str,
@@ -283,6 +315,36 @@ impl EnsemblClient for EnsemblHttpClient {
     ) -> Result<(), KiraError> {
         self.stream_to_file(&gtf_url(species, &info.assembly, release), destination)
     }
+}
+
+/// GTF identifiers are matched exactly against the first token of each FASTA header.
+pub(crate) fn missing_annotated_sequence(
+    fasta: &Path,
+    gtf: &Path,
+) -> Result<Option<String>, KiraError> {
+    let io_error = |err: std::io::Error| KiraError::Filesystem(err.to_string());
+    let mut fasta = crate::bio::open_text_reader(fasta)?;
+    let mut gtf = crate::bio::open_text_reader(gtf)?;
+    let mut seen = std::collections::HashSet::new();
+    let mut line = Vec::new();
+    while fasta.read_until(b'\n', &mut line).map_err(io_error)? != 0 {
+        if let Some(header) = line.strip_prefix(b">")
+            && let Some(id) = header.split(|byte| byte.is_ascii_whitespace()).next()
+        {
+            seen.insert(id.to_vec());
+        }
+        line.clear();
+    }
+    while gtf.read_until(b'\n', &mut line).map_err(io_error)? != 0 {
+        if !line.starts_with(b"#")
+            && let Some(tab) = line.iter().position(|&byte| byte == b'\t')
+            && !seen.contains(&line[..tab])
+        {
+            return Ok(Some(String::from_utf8_lossy(&line[..tab]).into_owned()));
+        }
+        line.clear();
+    }
+    Ok(None)
 }
 
 pub fn capitalize_species(species: &str) -> String {
@@ -296,6 +358,25 @@ pub fn capitalize_species(species: &str) -> String {
 #[cfg(test)]
 mod release_tests {
     use super::*;
+
+    #[test]
+    fn gtf_sequences_must_exist_in_fasta() {
+        let temp = tempfile::tempdir().unwrap();
+        let fasta = temp.path().join("test.fa");
+        let gtf = temp.path().join("test.gtf");
+        std::fs::write(&fasta, b">1 description\nACGT\n>2\nAGCT\n").unwrap();
+        std::fs::write(
+            &gtf,
+            b"# comment\n1\tsource\tgene\t1\t4\t.\t+\t.\tgene_id \"g\";\n",
+        )
+        .unwrap();
+        assert!(missing_annotated_sequence(&fasta, &gtf).unwrap().is_none());
+        std::fs::write(&gtf, b"chr1\tsource\tgene\t1\t4\t.\t+\t.\tgene_id \"g\";\n").unwrap();
+        assert_eq!(
+            missing_annotated_sequence(&fasta, &gtf).unwrap().as_deref(),
+            Some("chr1")
+        );
+    }
 
     #[test]
     fn archive_picks_the_requested_release_and_whole_assembly() {
