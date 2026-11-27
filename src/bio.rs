@@ -39,6 +39,7 @@ pub fn detect_format(path: &Path) -> Result<String, KiraError> {
     let stripped = name
         .trim_end_matches(".gz")
         .trim_end_matches(".bgz")
+        .trim_end_matches(".bgzf")
         .to_string();
     const FASTA: &[&str] = &[
         ".fa", ".fasta", ".fna", ".faa", ".ffn", ".frn", ".fas", ".fsa", ".mpfa", ".pep", ".seq",
@@ -57,9 +58,11 @@ pub fn detect_format(path: &Path) -> Result<String, KiraError> {
 }
 
 fn is_gz(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("gz") || e.eq_ignore_ascii_case("bgz"))
+    path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+        ["gz", "bgz", "bgzf"]
+            .iter()
+            .any(|suffix| e.eq_ignore_ascii_case(suffix))
+    })
 }
 
 /// Opens plain or gzip/bgzip-compressed text.
@@ -327,19 +330,34 @@ fn read_fai(fai_path: &Path, target: &str) -> Result<Option<FaiRecord>, KiraErro
 }
 
 /// Extracts a region into a FASTA file. Uses a samtools-style `.fai` index
-/// when one sits next to an uncompressed FASTA; otherwise streams the file and
-/// stops as soon as the target record has been emitted.
+/// for plain FASTA or a pair of `.fai` and `.gzi` indexes for BGZF.
+/// Falls back to reading sequentially when the indexes are absent.
 pub fn extract_region(fasta: &Path, region: &str, output: &Path) -> Result<u64, KiraError> {
     let (target, start, end) = parse_region(region)?;
     let out_file = File::create(output).map_err(|err| KiraError::Filesystem(err.to_string()))?;
     let mut writer = BufWriter::with_capacity(IO_BUF, out_file);
 
-    let fai_path = PathBuf::from(format!("{}.fai", fasta.display()));
-    if !is_gz(fasta)
+    let sidecar = |ext: &str| {
+        let mut path = fasta.as_os_str().to_owned();
+        path.push(ext);
+        PathBuf::from(path)
+    };
+    let fai_path = sidecar(".fai");
+    let gzi_path = sidecar(".gzi");
+    let compressed = is_gz(fasta);
+    if (!compressed || gzi_path.is_file())
         && fai_path.is_file()
         && let Some(rec) = read_fai(&fai_path, &target)?
     {
-        let emitted = extract_indexed(fasta, &rec, &target, start, end, &mut writer)?;
+        let emitted = extract_indexed(
+            fasta,
+            compressed.then_some(gzi_path.as_path()),
+            &rec,
+            &target,
+            start,
+            end,
+            &mut writer,
+        )?;
         writer
             .flush()
             .map_err(|err| KiraError::Filesystem(err.to_string()))?;
@@ -350,7 +368,7 @@ pub fn extract_region(fasta: &Path, region: &str, output: &Path) -> Result<u64, 
     let mut line = Vec::new();
     let mut in_target = false;
     let mut seq = Vec::<u8>::new();
-    let mut emitted = 0u64;
+    let mut position = 0u64;
     loop {
         line.clear();
         let n = reader
@@ -373,23 +391,34 @@ pub fn extract_region(fasta: &Path, region: &str, output: &Path) -> Result<u64, 
             continue;
         }
         if in_target {
-            seq.extend(line.iter().copied().filter(|b| !b.is_ascii_whitespace()));
-            if seq.len() as u64 >= end {
+            for base in line.iter().copied().filter(|b| !b.is_ascii_whitespace()) {
+                position += 1;
+                if position >= start {
+                    seq.push(base);
+                }
+                if position == end {
+                    break;
+                }
+            }
+            if position == end {
                 break;
             }
         }
     }
-    if in_target {
-        emitted = emit_region(&mut writer, &target, &seq, start, end)?;
+    if !seq.is_empty() {
+        writeln!(writer, ">{target}:{start}-{position}")
+            .map_err(|err| KiraError::Filesystem(err.to_string()))?;
+        write_wrapped(&mut writer, &seq)?;
     }
     writer
         .flush()
         .map_err(|err| KiraError::Filesystem(err.to_string()))?;
-    Ok(emitted)
+    Ok(seq.len() as u64)
 }
 
 fn extract_indexed<W: Write>(
     fasta: &Path,
+    gzi: Option<&Path>,
     rec: &FaiRecord,
     target: &str,
     start: u64,
@@ -401,20 +430,54 @@ fn extract_indexed<W: Write>(
     }
     let end = end.min(rec.length);
     let mut file = File::open(fasta).map_err(|err| KiraError::Filesystem(err.to_string()))?;
+    let invalid_index = || KiraError::Filesystem("invalid FASTA index offsets".to_string());
+    if rec.line_bases == 0 || rec.line_width < rec.line_bases {
+        return Err(invalid_index());
+    }
     let pos = |base0: u64| {
-        rec.offset + (base0 / rec.line_bases) * rec.line_width + base0 % rec.line_bases
+        (base0 / rec.line_bases)
+            .checked_mul(rec.line_width)?
+            .checked_add(rec.offset)?
+            .checked_add(base0 % rec.line_bases)
     };
-    let from = pos(start - 1);
-    let to = pos(end - 1) + 1;
-    file.seek(SeekFrom::Start(from))
+    let from = pos(start - 1).ok_or_else(invalid_index)?;
+    let to = pos(end - 1)
+        .and_then(|value| value.checked_add(1))
+        .ok_or_else(invalid_index)?;
+    let mut reader: Box<dyn Read> = if let Some(gzi) = gzi {
+        let (compressed, uncompressed) = gzi_block(gzi, from)
+            .map_err(|err| KiraError::Filesystem(format!("{}: {err}", gzi.display())))?;
+        file.seek(SeekFrom::Start(compressed))
+            .map_err(|err| KiraError::Filesystem(err.to_string()))?;
+        let mut decoder = MultiGzDecoder::new(file);
+        let skip = from - uncompressed;
+        let skipped = std::io::copy(&mut (&mut decoder).take(skip), &mut std::io::sink())
+            .map_err(|err| KiraError::Filesystem(err.to_string()))?;
+        if skipped != skip {
+            return Err(invalid_index());
+        }
+        Box::new(decoder)
+    } else {
+        file.seek(SeekFrom::Start(from))
+            .map_err(|err| KiraError::Filesystem(err.to_string()))?;
+        Box::new(file)
+    };
+    let mut raw = Vec::new();
+    reader
+        .by_ref()
+        .take(to - from)
+        .read_to_end(&mut raw)
         .map_err(|err| KiraError::Filesystem(err.to_string()))?;
-    let mut raw = vec![0u8; (to - from) as usize];
-    file.read_exact(&mut raw)
-        .map_err(|err| KiraError::Filesystem(err.to_string()))?;
+    if raw.len() as u64 != to - from {
+        return Err(invalid_index());
+    }
     let seq: Vec<u8> = raw
         .into_iter()
         .filter(|b| !b.is_ascii_whitespace())
         .collect();
+    if seq.len() as u64 != end - start + 1 {
+        return Err(invalid_index());
+    }
     writeln!(writer, ">{target}:{start}-{end}")
         .map_err(|err| KiraError::Filesystem(err.to_string()))?;
     write_wrapped(writer, &seq)?;
@@ -433,23 +496,37 @@ fn write_wrapped<W: Write>(writer: &mut W, seq: &[u8]) -> Result<(), KiraError> 
     Ok(())
 }
 
-fn emit_region<W: Write>(
-    writer: &mut W,
-    id: &str,
-    seq: &[u8],
-    start: u64,
-    end: u64,
-) -> Result<u64, KiraError> {
-    if (start as usize) > seq.len() {
-        return Ok(0);
+/// Find the BGZF block containing the specified uncompressed byte offset.
+fn gzi_block(path: &Path, offset: u64) -> std::io::Result<(u64, u64)> {
+    let mut file = File::open(path)?;
+    let read_u64 = |file: &mut File| -> std::io::Result<u64> {
+        let mut bytes = [0; 8];
+        file.read_exact(&mut bytes)?;
+        Ok(u64::from_le_bytes(bytes))
+    };
+    let mut high = read_u64(&mut file)?;
+    let size = file.metadata()?.len();
+    if size < 8 || (size - 8) % 16 != 0 || high != (size - 8) / 16 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid GZI length",
+        ));
     }
-    let s = (start - 1) as usize;
-    let e = (end as usize).min(seq.len());
-    let slice = &seq[s..e];
-    writeln!(writer, ">{id}:{start}-{}", e)
-        .map_err(|err| KiraError::Filesystem(err.to_string()))?;
-    write_wrapped(writer, slice)?;
-    Ok(slice.len() as u64)
+    let mut low = 0;
+    let mut block = (0, 0);
+    while low < high {
+        let index = low + (high - low) / 2;
+        file.seek(SeekFrom::Start(8 + index * 16))?;
+        let compressed = read_u64(&mut file)?;
+        let uncompressed = read_u64(&mut file)?;
+        if uncompressed <= offset {
+            block = (compressed, uncompressed);
+            low = index + 1;
+        } else {
+            high = index;
+        }
+    }
+    Ok(block)
 }
 
 // ---------------------------------------------------------------------------
