@@ -170,11 +170,15 @@ fn check_network(url: &str, name: &str) -> DoctorCheck {
 fn check_link_mode(store: &Store) -> DoctorCheck {
     use crate::store::LinkMode;
     let mode = LinkMode::from_env();
-    if mode == LinkMode::Copy {
+    if mode != LinkMode::Hardlink {
         return DoctorCheck {
             name: "link mode".to_string(),
             status: DoctorStatus::Ok,
-            detail: "copy (KIRA_BM_LINK_MODE=copy)".to_string(),
+            detail: match mode {
+                LinkMode::Auto => "reflink where available, otherwise copy",
+                _ => "copy (KIRA_BM_LINK_MODE=copy)",
+            }
+            .to_string(),
         };
     }
     let cache = store.cache_root().as_std_path();

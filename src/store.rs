@@ -28,6 +28,8 @@ pub struct Store {
 /// How dataset files are shared between the global cache and project stores.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LinkMode {
+    /// Use copy-on-write when available, or copy the bytes.
+    Auto,
     /// Hard-link when both sides are on the same filesystem, copy otherwise.
     Hardlink,
     /// Always copy.
@@ -35,7 +37,7 @@ pub enum LinkMode {
 }
 
 impl LinkMode {
-    /// `KIRA_BM_LINK_MODE=copy|hardlink` (default: hardlink).
+    /// `KIRA_BM_LINK_MODE=auto|copy|hardlink` (default: auto).
     pub fn from_env() -> Self {
         match std::env::var("KIRA_BM_LINK_MODE")
             .unwrap_or_default()
@@ -44,7 +46,8 @@ impl LinkMode {
             .as_str()
         {
             "copy" => LinkMode::Copy,
-            _ => LinkMode::Hardlink,
+            "hardlink" => LinkMode::Hardlink,
+            _ => LinkMode::Auto,
         }
     }
 }
@@ -470,8 +473,22 @@ impl Store {
         if dest.exists() {
             fs::remove_file(dest).map_err(|err| KiraError::Filesystem(err.to_string()))?;
         }
-        if LinkMode::from_env() == LinkMode::Hardlink && fs::hard_link(source, dest).is_ok() {
+        let mode = LinkMode::from_env();
+        if mode == LinkMode::Hardlink && fs::hard_link(source, dest).is_ok() {
             return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        if mode == LinkMode::Auto {
+            let source_file =
+                fs::File::open(source).map_err(|err| KiraError::Filesystem(err.to_string()))?;
+            let dest_file =
+                fs::File::create_new(dest).map_err(|err| KiraError::Filesystem(err.to_string()))?;
+            if rustix::fs::ioctl_ficlone(&dest_file, &source_file).is_ok() {
+                return source_file
+                    .metadata()
+                    .and_then(|m| dest_file.set_permissions(m.permissions()))
+                    .map_err(|err| KiraError::Filesystem(err.to_string()));
+            }
         }
         fs::copy(source, dest)
             .map(|_| ())

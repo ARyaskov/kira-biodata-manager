@@ -318,3 +318,40 @@ fn fetch_recovers_project_metadata_and_lock_after_publication_was_interrupted() 
     assert!(Store::find_metadata(store.project_root(), "protein", "1LYZ", Some("cif")).is_some());
     assert_eq!(verify_project(&store).unwrap().verified, 1);
 }
+
+#[test]
+fn default_cache_placement_isolates_in_place_writes() {
+    let temp = tempfile::tempdir().unwrap();
+    let cache = temp.path().join("cache");
+    let source = cache.join("proteins/1LYZ/1LYZ.cif");
+    std::fs::create_dir_all(source.parent().unwrap()).unwrap();
+    std::fs::write(&source, b"data_original\n").unwrap();
+    let command = |project: &std::path::Path, args: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_kira-bm"))
+            .current_dir(project)
+            .env("KIRA_BM_CACHE_DIR", &cache)
+            .env_remove("KIRA_BM_LINK_MODE")
+            .arg("--non-interactive")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    let a = temp.path().join("a");
+    let b = temp.path().join("b");
+    for project in [&a, &b] {
+        std::fs::create_dir(project).unwrap();
+        command(project, &["fetch", "protein:1LYZ", "--offline"]);
+    }
+    std::fs::write(
+        a.join(".kira-bm/proteins/1LYZ/1LYZ.cif"),
+        b"data_modified\n",
+    )
+    .unwrap();
+    assert_eq!(std::fs::read(&source).unwrap(), b"data_original\n");
+    command(&b, &["verify"]);
+}

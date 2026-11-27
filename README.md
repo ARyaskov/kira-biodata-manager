@@ -175,7 +175,7 @@ All exported paths are relative to the project directory.
 | Variable | Meaning |
 | --- | --- |
 | `KIRA_BM_CACHE_DIR` | Global cache location (default `$XDG_CACHE_HOME/kira-biodata-manager` or `~/.cache/kira-biodata-manager`). Useful on HPC with a shared cache. |
-| `KIRA_BM_LINK_MODE` | `hardlink` (default) or `copy`. With hard links the project store and the cache share file contents; treat dataset files as read-only. |
+| `KIRA_BM_LINK_MODE` | `auto` (default), `copy` or `hardlink`. Auto tries a Linux reflink and falls back to a copy. Explicit hard links share file contents and are intended for read-only data. |
 | `KIRA_BM_DOWNLOAD_JOBS` | Parallel downloads for multi-file datasets (GEO), default 4. |
 | `NCBI_API_KEY` | NCBI API key (10 req/s instead of 3), sent to Datasets and E-utilities. |
 | `NCBI_EMAIL` | Contact e-mail passed to E-utilities as recommended by NCBI. |
