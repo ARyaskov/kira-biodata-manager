@@ -127,6 +127,9 @@ struct ExportArgs {
     target: ExportTarget,
     #[arg(long)]
     output: String,
+    /// JSON mapping from run IDs to sample names and strandedness for nf-core/rnaseq
+    #[arg(long)]
+    samples: Option<std::path::PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -134,6 +137,7 @@ enum ExportTarget {
     Manifest,
     Snakemake,
     Nextflow,
+    NfCoreRnaseq,
     Bibtex,
     Ris,
     Dockerfile,
@@ -1053,6 +1057,13 @@ fn run_export(store: Store, args: ExportArgs) -> miette::Result<()> {
         ExportTarget::Manifest => exports::export_manifest(&store, &output),
         ExportTarget::Snakemake => exports::export_snakemake(&store, &output),
         ExportTarget::Nextflow => exports::export_nextflow(&store, &output),
+        ExportTarget::NfCoreRnaseq => {
+            let mapping = args
+                .samples
+                .as_deref()
+                .ok_or_else(|| miette::Report::msg("--samples is required for nf-core-rnaseq"))?;
+            exports::export_nf_core_rnaseq(&store, mapping, &output)
+        }
         ExportTarget::Bibtex => exports::export_citations_bibtex(&store, &output),
         ExportTarget::Ris => exports::export_citations_ris(&store, &output),
         ExportTarget::Dockerfile => exports::export_dockerfile(&store, &output),

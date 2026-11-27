@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use camino::Utf8Path;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::error::KiraError;
 use crate::store::{Metadata, Store};
@@ -16,6 +16,12 @@ pub struct ExportArtifact {
 /// One dataset as seen by workflow engines: paths are relative to the
 /// project directory so exports can be committed and used on other machines.
 #[derive(Debug, Clone, Serialize)]
+pub struct ManifestFile {
+    pub path: String,
+    pub role: &'static str,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ManifestEntry {
     pub key: String,
     pub dataset_type: String,
@@ -26,17 +32,18 @@ pub struct ManifestEntry {
     pub path: String,
     pub kind: &'static str,
     pub downloaded_at: String,
+    pub files: Vec<ManifestFile>,
 }
 
 fn manifest_entries(store: &Store) -> Result<Vec<ManifestEntry>, KiraError> {
     let metadata = Store::list_metadata(store.project_root())?;
     let project_dir = store.project_dir();
-    Ok(metadata
+    metadata
         .iter()
         .map(|meta| {
             let abs = Utf8Path::new(&meta.resolved_path);
             let path = Store::relativize(project_dir, abs);
-            ManifestEntry {
+            Ok(ManifestEntry {
                 key: dataset_key(meta),
                 dataset_type: meta.dataset_type.clone(),
                 id: meta.id.clone(),
@@ -45,9 +52,57 @@ fn manifest_entries(store: &Store) -> Result<Vec<ManifestEntry>, KiraError> {
                 kind: if abs.is_dir() { "directory" } else { "file" },
                 path,
                 downloaded_at: meta.downloaded_at.clone(),
-            }
+                files: manifest_files(project_dir, abs, &meta.dataset_type)?,
+            })
         })
-        .collect())
+        .collect()
+}
+
+fn manifest_files(
+    root: &Utf8Path,
+    path: &Utf8Path,
+    dataset_type: &str,
+) -> Result<Vec<ManifestFile>, KiraError> {
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let mut files = Vec::new();
+    for entry in walkdir::WalkDir::new(path).sort_by_file_name() {
+        let entry = entry.map_err(|err| KiraError::Filesystem(err.to_string()))?;
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        let path = Utf8Path::from_path(entry.path())
+            .ok_or_else(|| KiraError::Filesystem("non-UTF-8 manifest path".into()))?;
+        let name = path.file_name().unwrap_or_default();
+        if crate::hashing::is_generated_file(name) || name == "metadata.raw.json" {
+            continue;
+        }
+        let role = match (dataset_type, name) {
+            ("srr", "reads_1.fastq.gz" | "reads_1.fastq") => "read1",
+            ("srr", "reads_2.fastq.gz" | "reads_2.fastq") => "read2",
+            ("srr", "reads.fastq.gz" | "reads.fastq") => "single_read",
+            ("srr", "reads_unpaired.fastq.gz" | "reads_unpaired.fastq") => "unpaired_read",
+            ("genome" | "ensembl", name) if name.ends_with(".fna") || name == "genome.fa.gz" => {
+                "reference_fasta"
+            }
+            ("genome" | "ensembl", name)
+                if name.ends_with(".gff3")
+                    || name.ends_with(".gff")
+                    || name.ends_with(".gtf")
+                    || name.ends_with(".gtf.gz") =>
+            {
+                "annotation"
+            }
+            ("protein", _) => "structure",
+            _ => "data",
+        };
+        files.push(ManifestFile {
+            path: Store::relativize(root, path),
+            role,
+        });
+    }
+    Ok(files)
 }
 
 fn dataset_key(meta: &Metadata) -> String {
@@ -66,6 +121,7 @@ fn py_str(value: &str) -> String {
 pub fn export_manifest(store: &Store, output: &Path) -> Result<ExportArtifact, KiraError> {
     let entries = manifest_entries(store)?;
     let payload = serde_json::json!({
+        "schema_version": 1,
         "generator": format!("kira-bm/{}", env!("CARGO_PKG_VERSION")),
         "project_dir": ".",
         "datasets": entries,
@@ -116,11 +172,15 @@ pub fn export_snakemake(store: &Store, output: &Path) -> Result<ExportArtifact, 
     writeln!(snakefile, "    input:").ok();
     let inputs: Vec<String> = entries
         .iter()
-        .map(|e| {
-            if e.kind == "directory" {
-                format!("        directory(KIRA_DATASETS[{}])", py_str(&e.key))
+        .flat_map(|entry| {
+            if entry.files.is_empty() {
+                vec![format!("        {}", py_str(&entry.path))]
             } else {
-                format!("        KIRA_DATASETS[{}]", py_str(&e.key))
+                entry
+                    .files
+                    .iter()
+                    .map(|file| format!("        {}", py_str(&file.path)))
+                    .collect()
             }
         })
         .collect();
@@ -142,41 +202,7 @@ pub fn export_nextflow(store: &Store, output: &Path) -> Result<ExportArtifact, K
     )
     .ok();
     for e in &entries {
-        let (fq1, fq2) = if e.dataset_type == "srr" {
-            let dir = Utf8Path::new(&e.path);
-            let root = store.project_dir().join(dir);
-            let pick = |name: &str| -> String {
-                let candidate = root.join(name);
-                if candidate.as_std_path().exists() {
-                    dir.join(name).as_str().replace('\\', "/")
-                } else {
-                    String::new()
-                }
-            };
-            let single = [
-                "reads.fastq.gz",
-                "reads.fasta.gz",
-                "reads.fastq",
-                "reads.fasta",
-            ]
-            .iter()
-            .map(|n| pick(n))
-            .find(|p| !p.is_empty())
-            .unwrap_or_default();
-            let r1 = ["reads_1.fastq.gz", "reads_1.fasta.gz", "reads_1.fastq"]
-                .iter()
-                .map(|n| pick(n))
-                .find(|p| !p.is_empty())
-                .unwrap_or(single);
-            let r2 = ["reads_2.fastq.gz", "reads_2.fasta.gz", "reads_2.fastq"]
-                .iter()
-                .map(|n| pick(n))
-                .find(|p| !p.is_empty())
-                .unwrap_or_default();
-            (r1, r2)
-        } else {
-            (String::new(), String::new())
-        };
+        let (fq1, fq2) = fastq_paths(e);
         writeln!(
             out,
             "{},{},{},{},{},{},{}",
@@ -185,12 +211,102 @@ pub fn export_nextflow(store: &Store, output: &Path) -> Result<ExportArtifact, K
             csv(&e.source),
             csv(e.format.as_deref().unwrap_or("")),
             csv(&e.path),
-            csv(&fq1),
-            csv(&fq2)
+            csv(fq1),
+            csv(fq2)
         )
         .ok();
     }
     write_text(output, &out)
+}
+
+fn fastq_paths(entry: &ManifestEntry) -> (&str, &str) {
+    let by_role = |role| {
+        entry
+            .files
+            .iter()
+            .find(|file| file.role == role)
+            .map(|file| file.path.as_str())
+    };
+    (
+        by_role("read1")
+            .or_else(|| by_role("single_read"))
+            .unwrap_or_default(),
+        by_role("read2").unwrap_or_default(),
+    )
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RnaSeqSample {
+    sample: String,
+    strandedness: String,
+}
+
+pub fn export_nf_core_rnaseq(
+    store: &Store,
+    mapping: &Path,
+    output: &Path,
+) -> Result<ExportArtifact, KiraError> {
+    let payload = std::fs::read(mapping).map_err(|err| KiraError::Filesystem(err.to_string()))?;
+    let mapping: std::collections::BTreeMap<String, RnaSeqSample> =
+        serde_json::from_slice(&payload).map_err(|err| KiraError::ConfigParse(err.to_string()))?;
+    if mapping.is_empty() {
+        return Err(KiraError::ConfigParse(
+            "empty run-to-sample mapping".to_owned(),
+        ));
+    }
+    let entries = manifest_entries(store)?;
+    let mut rows = String::from("sample,fastq_1,fastq_2,strandedness\n");
+    for (run, sample) in mapping {
+        if sample.sample.trim().is_empty()
+            || sample.sample.contains(['\r', '\n'])
+            || !matches!(
+                sample.strandedness.as_str(),
+                "unstranded" | "forward" | "reverse" | "auto"
+            )
+        {
+            return Err(KiraError::ConfigParse(format!(
+                "{run}: invalid sample name or strandedness"
+            )));
+        }
+        let entry = entries
+            .iter()
+            .find(|entry| {
+                entry.dataset_type == "srr"
+                    && entry.id == run
+                    && entry.format.as_deref() == Some("fastq")
+            })
+            .ok_or_else(|| KiraError::DatasetNotFound(run.clone()))?;
+        let (r1, r2) = fastq_paths(entry);
+        if r1.is_empty()
+            || ![r1, r2]
+                .into_iter()
+                .filter(|p| !p.is_empty())
+                .all(|p| p.ends_with(".fastq.gz"))
+            || (entry.files.iter().any(|file| file.role == "read1") && r2.is_empty())
+        {
+            return Err(KiraError::ConfigParse(format!(
+                "{run}: expected a complete gzipped FASTQ layout"
+            )));
+        }
+        let absolute = |path: &str| {
+            if path.is_empty() {
+                String::new()
+            } else {
+                store.project_dir().join(path).as_str().replace('\\', "/")
+            }
+        };
+        writeln!(
+            rows,
+            "{},{},{},{}",
+            csv(&sample.sample),
+            csv(&absolute(r1)),
+            csv(&absolute(r2)),
+            csv(&sample.strandedness)
+        )
+        .ok();
+    }
+    write_text(output, &rows)
 }
 
 fn csv(value: &str) -> String {

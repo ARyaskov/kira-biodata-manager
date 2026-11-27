@@ -131,8 +131,15 @@ use), and removes orphaned cache metadata records.
 
 ## export
 
+The \`manifest\` target includes a schema version and paths and roles for individual files.
+The \`nf-core-rnaseq\` target takes \`--samples PATH\` with a JSON mapping such as
+\`{"SRR123":{"sample":"sample_a","strandedness":"auto"}}\`. Use the same sample
+name for multiple runs of one biological sample. The CSV uses absolute FASTQ paths.
+
+
+
 ```
-kira-bm export --target manifest|snakemake|nextflow|bibtex|ris|dockerfile --output PATH
+kira-bm export --target manifest|snakemake|nextflow|nf-core-rnaseq|bibtex|ris|dockerfile --output PATH [--samples PATH]
 ```
 
 - `manifest`: JSON list of datasets with project-relative paths.
