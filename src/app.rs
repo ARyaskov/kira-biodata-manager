@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::config::{
-    Config, DoiEntry, GenomeEntry, GenomeEntryObject, IdEntry, ProteinEntry, ProteinEntryObject,
-    ResolvedConfig, SrrEntry, SrrEntryObject, UniprotEntry, normalize_include,
+    Config, DatasetRequest, DoiEntry, GenomeEntry, GenomeEntryObject, IdEntry, ProteinEntry,
+    ProteinEntryObject, ResolvedConfig, SrrEntry, SrrEntryObject, UniprotEntry, normalize_include,
 };
 use crate::domain::{
     DatasetSpecifier, Doi, GenomeAccession, GeoSeriesAccession, ProteinFormat, ProteinId,
@@ -433,7 +433,7 @@ impl<
             return self.fetch_doi(doi.clone(), overrides, options, sink);
         }
         if let Some(spec) = specifier {
-            let item = self.fetch_single(spec, overrides, options, sink)?;
+            let item = self.fetch_single(spec.into(), &overrides, &options, sink);
             let failed = usize::from(item.error.is_some());
             return Ok(FetchResult {
                 items: vec![item],
@@ -446,76 +446,17 @@ impl<
         };
 
         let mut items = Vec::new();
-        for protein in &config.proteins {
-            let format = overrides.protein_format.unwrap_or(protein.format);
-            items.push(self.guarded(
-                "protein",
-                protein.id.as_str(),
-                Some(format.to_string()),
-                || self.fetch_protein(protein.id.clone(), format, &options, sink),
-            ));
-        }
-        for genome in &config.genomes {
-            items.push(self.guarded("genome", genome.accession.as_str(), None, || {
-                self.fetch_genome(
-                    genome.accession.clone(),
-                    genome.include.clone(),
-                    &options,
-                    sink,
-                )
-            }));
-        }
-        for srr in &config.srr {
-            let format = overrides.srr_format.unwrap_or(srr.format);
-            let paired = overrides.srr_paired.unwrap_or(srr.paired);
-            items.push(
-                self.guarded("srr", srr.id.as_str(), Some(format.to_string()), || {
-                    self.fetch_srr(srr.id.clone(), format, paired, &options, sink)
-                }),
-            );
-        }
-        for uni in &config.uniprot {
-            items.push(self.guarded("uniprot", uni.id.as_str(), None, || {
-                self.fetch_uniprot(uni.id.clone(), &options, sink)
-            }));
-        }
-        for acc in &config.expression {
-            items.push(self.guarded("expression", acc.as_str(), None, || {
-                self.fetch_expression(acc.clone(), false, &options, sink)
-            }));
-        }
-        for acc in &config.expression10x {
-            items.push(self.guarded("expression10x", acc.as_str(), None, || {
-                self.fetch_expression(acc.clone(), true, &options, sink)
-            }));
-        }
-        for id in &config.alphafold {
-            items.push(self.guarded("alphafold", id.as_str(), None, || {
-                self.fetch_alphafold(id.clone(), &options, sink)
-            }));
-        }
-        for spec in &config.ensembl {
-            items.push(self.guarded("ensembl", &spec.as_canonical(), None, || {
-                self.fetch_ensembl(spec.clone(), &options, sink)
-            }));
-        }
-        for id in &config.pfam {
-            items.push(self.guarded("pfam", id.as_str(), None, || {
-                self.fetch_pfam(id.clone(), &options, sink)
-            }));
-        }
-        for spec in &config.knowledge {
-            items.push(self.guarded(spec.dataset_type(), &spec.id(), None, || {
-                self.fetch_knowledge(spec.clone(), &options, sink)
-            }));
-        }
-        for doi in &config.doi {
-            match self.fetch_doi(doi.id.clone(), overrides.clone(), options.clone(), sink) {
-                Ok(result) => items.extend(result.items),
-                Err(err) => {
-                    emit(sink, format!("error doi {}: {err}", doi.id));
-                    items.push(error_item("doi", doi.id.as_str(), None, &err));
+        for request in config.requests() {
+            if let DatasetSpecifier::Doi(doi) = &request.specifier {
+                match self.fetch_doi(doi.clone(), overrides.clone(), options.clone(), sink) {
+                    Ok(result) => items.extend(result.items),
+                    Err(err) => {
+                        emit(sink, format!("error doi {}: {err}", doi.as_str()));
+                        items.push(error_item("doi", doi.as_str(), None, &err));
+                    }
                 }
+            } else {
+                items.push(self.fetch_single(request, &overrides, &options, sink));
             }
         }
 
@@ -527,84 +468,55 @@ impl<
         })
     }
 
-    /// Runs one dataset fetch and turns a failure into an `error` item so the
-    /// rest of the config still gets processed.
-    fn guarded<F>(
-        &self,
-        dataset_type: &str,
-        id: &str,
-        format: Option<String>,
-        f: F,
-    ) -> FetchItemResult
-    where
-        F: FnOnce() -> Result<FetchItemResult, KiraError>,
-    {
-        match f() {
-            Ok(item) => item,
-            Err(err) => error_item(dataset_type, id, format, &err),
-        }
-    }
-
     fn fetch_single(
         &self,
-        specifier: DatasetSpecifier,
-        overrides: FetchOverrides,
-        options: FetchOptions,
+        mut request: DatasetRequest,
+        overrides: &FetchOverrides,
+        options: &FetchOptions,
         sink: &dyn ProgressSink,
-    ) -> Result<FetchItemResult, KiraError> {
+    ) -> FetchItemResult {
+        request.protein_format = overrides.protein_format.unwrap_or(request.protein_format);
+        request.srr_format = overrides.srr_format.unwrap_or(request.srr_format);
+        request.srr_paired = overrides.srr_paired.unwrap_or(request.srr_paired);
+        let format = request.format();
+        let DatasetRequest {
+            specifier,
+            protein_format,
+            srr_format,
+            srr_paired,
+            genome_include,
+        } = request;
         let dataset_type = specifier.dataset_type();
         let id = specifier.id();
-        let format = match &specifier {
-            DatasetSpecifier::Protein(_) => Some(
-                overrides
-                    .protein_format
-                    .unwrap_or(ProteinFormat::Cif)
-                    .to_string(),
-            ),
-            DatasetSpecifier::Srr(_) => {
-                Some(overrides.srr_format.unwrap_or(SrrFormat::Fastq).to_string())
-            }
-            _ => None,
-        };
         let result = match specifier {
-            DatasetSpecifier::Protein(id) => self.fetch_protein(
-                id,
-                overrides.protein_format.unwrap_or(ProteinFormat::Cif),
-                &options,
+            DatasetSpecifier::Protein(id) => self.fetch_protein(id, protein_format, options, sink),
+            DatasetSpecifier::Genome(acc) => self.fetch_genome(
+                acc,
+                genome_include.unwrap_or_else(crate::config::default_genome_include),
+                options,
                 sink,
             ),
-            DatasetSpecifier::Genome(acc) => {
-                self.fetch_genome(acc, crate::config::default_genome_include(), &options, sink)
-            }
-            DatasetSpecifier::Srr(id) => self.fetch_srr(
-                id,
-                overrides.srr_format.unwrap_or(SrrFormat::Fastq),
-                overrides.srr_paired.unwrap_or(false),
-                &options,
-                sink,
-            ),
-            DatasetSpecifier::Uniprot(id) => self.fetch_uniprot(id, &options, sink),
+            DatasetSpecifier::Srr(id) => self.fetch_srr(id, srr_format, srr_paired, options, sink),
+            DatasetSpecifier::Uniprot(id) => self.fetch_uniprot(id, options, sink),
             DatasetSpecifier::Doi(_) => Err(KiraError::DoiResolution(
                 "doi resolution must be invoked from the top-level fetch".to_string(),
             )),
-            DatasetSpecifier::Expression(acc) => self.fetch_expression(acc, false, &options, sink),
-            DatasetSpecifier::Expression10x(acc) => {
-                self.fetch_expression(acc, true, &options, sink)
-            }
-            DatasetSpecifier::Alphafold(id) => self.fetch_alphafold(id, &options, sink),
-            DatasetSpecifier::Ensembl(spec) => self.fetch_ensembl(spec, &options, sink),
-            DatasetSpecifier::Pfam(id) => self.fetch_pfam(id, &options, sink),
+            DatasetSpecifier::Expression(acc) => self.fetch_expression(acc, false, options, sink),
+            DatasetSpecifier::Expression10x(acc) => self.fetch_expression(acc, true, options, sink),
+            DatasetSpecifier::Alphafold(id) => self.fetch_alphafold(id, options, sink),
+            DatasetSpecifier::Ensembl(spec) => self.fetch_ensembl(spec, options, sink),
+            DatasetSpecifier::Pfam(id) => self.fetch_pfam(id, options, sink),
             spec @ (DatasetSpecifier::Go(_)
             | DatasetSpecifier::Kegg
-            | DatasetSpecifier::Reactome) => self.fetch_knowledge(spec, &options, sink),
+            | DatasetSpecifier::Reactome) => self.fetch_knowledge(spec, options, sink),
         };
-        Ok(match result {
+        match result {
             Ok(item) => item,
             Err(err) => {
                 emit(sink, format!("error {dataset_type}:{id}: {err}"));
                 error_item(dataset_type, &id, format, &err)
             }
-        })
+        }
     }
 
     fn update_lockfile(
@@ -634,10 +546,16 @@ impl<
                 Utf8Path::from_path(&project_dir).unwrap_or(self.store.project_dir()),
                 Utf8Path::new(path),
             );
-            // A fresh download of a shared directory (srr fastq vs fasta)
-            // replaces the other format's files: drop their stale entries.
-            if item.action == "download" && item.dataset_type == "srr" {
-                lock.remove(&item.dataset_type, &item.id);
+            // Earlier versions could leave multiple SRR entries pointing to the same path.
+            if item.dataset_type == "srr" {
+                let previous_count = lock.entries.len();
+                lock.entries.retain(|_, previous| {
+                    previous.dataset_type != item.dataset_type
+                        || previous.id != item.id
+                        || previous.resolved_path != rel
+                        || previous.format == item.format
+                });
+                changed |= previous_count != lock.entries.len();
             }
             // Unchanged datasets keep their entry: re-hashing gigabytes on
             // every run is what made `kira-bm fetch` slow.
@@ -964,7 +882,7 @@ impl<
     /// The common project/cache/download flow shared by every dataset type.
     fn materialize<F>(
         &self,
-        p: Placement,
+        mut p: Placement,
         options: &FetchOptions,
         sink: &dyn ProgressSink,
         produce: F,
@@ -996,6 +914,27 @@ impl<
                     })
             })
             .transpose()?;
+        if p.dataset_type == "srr" {
+            let legacy_project = p.project_target.with_file_name(&p.id);
+            let locked_legacy = expected.is_some_and(|entry| {
+                Lockfile::resolve_entry_path(self.store.project_root(), entry)
+                    == legacy_project.as_std_path()
+            });
+            if locked_legacy
+                || (expected.is_none()
+                    && !p.project_target.exists()
+                    && has_file_with_suffix(&legacy_project, p.required_suffix.as_deref()))
+            {
+                p.project_target = legacy_project;
+            }
+            let legacy_cache = p.cache_target.with_file_name(&p.id);
+            if !options.no_cache
+                && !p.cache_target.exists()
+                && has_file_with_suffix(&legacy_cache, p.required_suffix.as_deref())
+            {
+                p.cache_target = legacy_cache;
+            }
+        }
         if let Some(entry) = expected
             && Lockfile::resolve_entry_path(self.store.project_root(), entry)
                 != p.project_target.as_std_path()
@@ -1321,8 +1260,14 @@ impl<
             format: Some(format.to_string()),
             source: "sra",
             kind: TargetKind::Dir,
-            project_target: self.store.project_srr_dir(&id),
-            cache_target: self.store.cache_srr_dir(&id),
+            project_target: self
+                .store
+                .project_srr_dir(&id)
+                .with_file_name(format!("{id}.{format}")),
+            cache_target: self
+                .store
+                .cache_srr_dir(&id)
+                .with_file_name(format!("{id}.{format}")),
             request_options: paired_hint.then(|| json!({ "paired": true })),
             required_suffix: Some(format!(".{format}.gz")),
         };
@@ -1890,7 +1835,7 @@ impl<
             if matches!(spec, DatasetSpecifier::Doi(_)) {
                 continue;
             }
-            items.push(self.fetch_single(spec, overrides.clone(), options.clone(), sink)?);
+            items.push(self.fetch_single(spec.into(), &overrides, &options, sink));
         }
         let failed = items.iter().filter(|i| i.error.is_some()).count();
         Ok(FetchResult {

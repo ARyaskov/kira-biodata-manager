@@ -176,50 +176,94 @@ pub struct ResolvedConfig {
     pub knowledge: Vec<DatasetSpecifier>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct DatasetRequest {
+    pub specifier: DatasetSpecifier,
+    pub protein_format: ProteinFormat,
+    pub srr_format: SrrFormat,
+    pub srr_paired: bool,
+    pub genome_include: Option<Vec<String>>,
+}
+
+impl From<DatasetSpecifier> for DatasetRequest {
+    fn from(specifier: DatasetSpecifier) -> Self {
+        Self {
+            specifier,
+            protein_format: ProteinFormat::Cif,
+            srr_format: SrrFormat::Fastq,
+            srr_paired: false,
+            genome_include: None,
+        }
+    }
+}
+
+impl DatasetRequest {
+    pub fn format(&self) -> Option<String> {
+        match self.specifier {
+            DatasetSpecifier::Protein(_) => Some(self.protein_format.to_string()),
+            DatasetSpecifier::Srr(_) => Some(self.srr_format.to_string()),
+            _ => None,
+        }
+    }
+}
+
 impl ResolvedConfig {
     /// Every dataset requested by the config, in fetch order.
     pub fn specifiers(&self) -> Vec<DatasetSpecifier> {
-        let mut out = Vec::new();
-        out.extend(
-            self.proteins
-                .iter()
-                .map(|p| DatasetSpecifier::Protein(p.id.clone())),
-        );
-        out.extend(
-            self.genomes
-                .iter()
-                .map(|g| DatasetSpecifier::Genome(g.accession.clone())),
-        );
-        out.extend(self.srr.iter().map(|s| DatasetSpecifier::Srr(s.id.clone())));
-        out.extend(
+        self.requests()
+            .into_iter()
+            .map(|request| request.specifier)
+            .collect()
+    }
+
+    pub(crate) fn requests(&self) -> Vec<DatasetRequest> {
+        let mut requests = Vec::new();
+        requests.extend(self.proteins.iter().map(|entry| DatasetRequest {
+            protein_format: entry.format,
+            ..DatasetSpecifier::Protein(entry.id.clone()).into()
+        }));
+        requests.extend(self.genomes.iter().map(|entry| DatasetRequest {
+            genome_include: Some(entry.include.clone()),
+            ..DatasetSpecifier::Genome(entry.accession.clone()).into()
+        }));
+        requests.extend(self.srr.iter().map(|entry| DatasetRequest {
+            srr_format: entry.format,
+            srr_paired: entry.paired,
+            ..DatasetSpecifier::Srr(entry.id.clone()).into()
+        }));
+        requests.extend(
             self.uniprot
                 .iter()
-                .map(|u| DatasetSpecifier::Uniprot(u.id.clone())),
+                .map(|entry| DatasetSpecifier::Uniprot(entry.id.clone()))
+                .chain(
+                    self.expression
+                        .iter()
+                        .cloned()
+                        .map(DatasetSpecifier::Expression),
+                )
+                .chain(
+                    self.expression10x
+                        .iter()
+                        .cloned()
+                        .map(DatasetSpecifier::Expression10x),
+                )
+                .chain(
+                    self.alphafold
+                        .iter()
+                        .cloned()
+                        .map(DatasetSpecifier::Alphafold),
+                )
+                .chain(self.ensembl.iter().cloned().map(DatasetSpecifier::Ensembl))
+                .chain(self.pfam.iter().cloned().map(DatasetSpecifier::Pfam))
+                .chain(self.knowledge.iter().cloned())
+                .chain(
+                    self.doi
+                        .iter()
+                        .map(|entry| DatasetSpecifier::Doi(entry.id.clone())),
+                )
+                .map(DatasetRequest::from),
         );
-        out.extend(
-            self.expression
-                .iter()
-                .map(|e| DatasetSpecifier::Expression(e.clone())),
-        );
-        out.extend(
-            self.expression10x
-                .iter()
-                .map(|e| DatasetSpecifier::Expression10x(e.clone())),
-        );
-        out.extend(
-            self.alphafold
-                .iter()
-                .map(|a| DatasetSpecifier::Alphafold(a.clone())),
-        );
-        out.extend(
-            self.ensembl
-                .iter()
-                .map(|e| DatasetSpecifier::Ensembl(e.clone())),
-        );
-        out.extend(self.pfam.iter().map(|p| DatasetSpecifier::Pfam(p.clone())));
-        out.extend(self.knowledge.iter().cloned());
-        out.extend(self.doi.iter().map(|d| DatasetSpecifier::Doi(d.id.clone())));
-        out
+        requests
     }
 }
 

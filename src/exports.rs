@@ -106,10 +106,7 @@ fn manifest_files(
 }
 
 fn dataset_key(meta: &Metadata) -> String {
-    match &meta.format {
-        Some(fmt) => format!("{}:{}:{}", meta.dataset_type, meta.id, fmt),
-        None => format!("{}:{}", meta.dataset_type, meta.id),
-    }
+    crate::lock::Lockfile::key(&meta.dataset_type, &meta.id, meta.format.as_deref())
 }
 
 /// Python/Snakemake string literal (JSON escaping is a subset of Python's).

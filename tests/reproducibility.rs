@@ -222,3 +222,49 @@ fn locked_offline_cli_restores_only_matching_bytes() {
     assert_eq!(std::fs::read(&restored).unwrap(), b"data_previous\n");
     assert_eq!(std::fs::read(&lock_path).unwrap(), expected_lock);
 }
+
+#[test]
+fn srr_variants_coexist_and_prune_removes_only_the_unrequested_format() {
+    use std::process::Command;
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let cache = root.join("cache");
+    for (format, filename) in [("fastq", "reads.fastq.gz"), ("fasta", "reads.fasta.gz")] {
+        let dir = cache.join(format!("srr/SRR123.{format}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(filename), format).unwrap();
+    }
+    let command = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_kira-bm"))
+            .current_dir(root)
+            .env("KIRA_BM_CACHE_DIR", &cache)
+            .arg("--non-interactive")
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    command(&["fetch", "srr:SRR123", "--offline", "--format", "fastq"]);
+    command(&["fetch", "srr:SRR123", "--offline", "--format", "fasta"]);
+    let lock_path = root.join("kira-bm.lock");
+    assert_eq!(Lockfile::load(&lock_path).unwrap().entries.len(), 2);
+
+    std::fs::write(
+        root.join("kira-bm.json"),
+        r#"{"srr":[{"id":"SRR123","format":"fastq"}]}"#,
+    )
+    .unwrap();
+    command(&["prune"]);
+    let lock = Lockfile::load(&lock_path).unwrap();
+    assert!(lock.get("srr", "SRR123", Some("fastq")).is_some());
+    assert!(lock.get("srr", "SRR123", Some("fasta")).is_none());
+    assert!(
+        root.join(".kira-bm/srr/SRR123.fastq/reads.fastq.gz")
+            .is_file()
+    );
+    assert!(!root.join(".kira-bm/srr/SRR123.fasta").exists());
+}

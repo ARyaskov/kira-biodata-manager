@@ -32,16 +32,30 @@ pub struct GcReport {
 pub fn prune_project(store: &Store, config: &ResolvedConfig) -> Result<PruneReport, KiraError> {
     let _guard = store.lock_project()?;
     let metadata = Store::list_metadata(store.project_root())?;
-    let wanted: HashSet<(String, String)> = build_wanted(store, config);
+    let (wanted, doi_targets) = build_wanted(store, config);
+    let is_wanted = |meta: &crate::store::Metadata| {
+        wanted.contains(&Lockfile::key(
+            &meta.dataset_type,
+            &meta.id,
+            meta.format.as_deref(),
+        )) || doi_targets.contains(&Lockfile::key(&meta.dataset_type, &meta.id, None))
+    };
+    let kept_paths: HashSet<_> = metadata
+        .iter()
+        .filter(|meta| is_wanted(meta))
+        .map(|meta| meta.resolved_path.clone())
+        .collect();
     let mut removed = Vec::new();
     let mut kept = 0;
     for meta in metadata {
-        if wanted.contains(&(meta.dataset_type.clone(), meta.id.clone())) {
+        if is_wanted(&meta) {
             kept += 1;
             continue;
         }
         let target = Path::new(&meta.resolved_path);
-        let removed_one = if target.is_dir() {
+        let removed_one = if kept_paths.contains(&meta.resolved_path) {
+            true
+        } else if target.is_dir() {
             std::fs::remove_dir_all(target).is_ok()
         } else if target.is_file() {
             std::fs::remove_file(target).is_ok()
@@ -64,16 +78,18 @@ pub fn prune_project(store: &Store, config: &ResolvedConfig) -> Result<PruneRepo
             {
                 let _ = std::fs::remove_dir(parent);
             }
-            removed.push(format!("{}:{}", meta.dataset_type, meta.id));
+            removed.push(Lockfile::key(
+                &meta.dataset_type,
+                &meta.id,
+                meta.format.as_deref(),
+            ));
         }
     }
     if !removed.is_empty() {
         let lock_path = Lockfile::project_path(store.project_root());
         let mut lock = Lockfile::load(&lock_path)?;
         for entry in &removed {
-            if let Some((dt, id)) = entry.split_once(':') {
-                lock.remove(dt, id);
-            }
+            lock.entries.remove(entry);
         }
         lock.save(&lock_path)?;
     }
@@ -199,11 +215,17 @@ pub fn dir_size(root: &Path) -> Result<u64, KiraError> {
     Ok(total)
 }
 
-fn build_wanted(store: &Store, config: &ResolvedConfig) -> HashSet<(String, String)> {
-    let mut set = HashSet::new();
-    for spec in config.specifiers() {
-        set.insert((spec.dataset_type().to_string(), spec.id()));
-        if let DatasetSpecifier::Doi(doi) = &spec {
+fn build_wanted(store: &Store, config: &ResolvedConfig) -> (HashSet<String>, HashSet<String>) {
+    let mut exact = HashSet::new();
+    let mut doi_targets = HashSet::new();
+    for request in config.requests() {
+        let spec = &request.specifier;
+        exact.insert(Lockfile::key(
+            spec.dataset_type(),
+            &spec.id(),
+            request.format().as_deref(),
+        ));
+        if let DatasetSpecifier::Doi(doi) = spec {
             // datasets hydrated from a DOI are wanted as long as the DOI is
             let path = store.project_doi_resolution_path(doi);
             if let Ok(content) = std::fs::read_to_string(path.as_std_path())
@@ -215,11 +237,11 @@ fn build_wanted(store: &Store, config: &ResolvedConfig) -> HashSet<(String, Stri
                         t.get("dataset_type").and_then(|v| v.as_str()),
                         t.get("id").and_then(|v| v.as_str()),
                     ) {
-                        set.insert((dt.to_string(), id.to_string()));
+                        doi_targets.insert(Lockfile::key(dt, id, None));
                     }
                 }
             }
         }
     }
-    set
+    (exact, doi_targets)
 }
