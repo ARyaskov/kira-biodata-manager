@@ -135,11 +135,13 @@ The \`manifest\` target includes a schema version and paths and roles for indivi
 The \`nf-core-rnaseq\` target takes \`--samples PATH\` with a JSON mapping such as
 \`{"SRR123":{"sample":"sample_a","strandedness":"auto"}}\`. Use the same sample
 name for multiple runs of one biological sample. The CSV uses absolute FASTQ paths.
+Use the 10x target with --accession GSE and a new output directory to prepare
+one canonical matrix directory per sample for Seurat or Scanpy.
 
 
 
 ```
-kira-bm export --target manifest|snakemake|nextflow|nf-core-rnaseq|bibtex|ris|dockerfile --output PATH [--samples PATH]
+kira-bm export --target manifest|snakemake|nextflow|nf-core-rnaseq|10x|bibtex|ris|dockerfile --output PATH [--samples PATH] [--accession GSE]
 ```
 
 - `manifest`: JSON list of datasets with project-relative paths.

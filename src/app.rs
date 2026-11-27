@@ -8,7 +8,7 @@ use camino::{Utf8Path, Utf8PathBuf};
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use rayon::prelude::*;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::config::{
@@ -1490,7 +1490,7 @@ impl<
                 }
                 let urls: Vec<String> =
                     bundles.iter().flat_map(|b| b.urls.iter().cloned()).collect();
-                (unique_sorted(urls), bundles.len(), true)
+                (unique_sorted(urls), bundles, true)
             } else {
                 let mut urls = soft.series_files.clone();
                 let mut samples = false;
@@ -1498,7 +1498,7 @@ impl<
                     urls.extend(soft.sample_urls());
                     samples = !soft.sample_files.is_empty();
                 }
-                (unique_sorted(urls), 0, samples)
+                (unique_sorted(urls), Vec::new(), samples)
             };
             if urls.is_empty() {
                 return Err(KiraError::GeoResolution(format!(
@@ -1528,7 +1528,8 @@ impl<
                 accession: accession.as_str().to_string(),
                 organism: soft.organism.clone(),
                 bundle_format: tenx.then(|| "10x".to_string()),
-                n_bundles: tenx.then_some(bundles),
+                n_bundles: tenx.then_some(bundles.len()),
+                bundles: bundles.iter().map(TenxBundle::from_urls).collect::<Result<_, _>>()?,
                 samples_included,
                 files: unique_sorted(files),
                 downloaded_at: iso_timestamp(),
@@ -2007,6 +2008,8 @@ struct ExpressionMetadataFile {
     bundle_format: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     n_bundles: Option<usize>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    bundles: Vec<TenxBundle>,
     samples_included: bool,
     files: Vec<String>,
     downloaded_at: String,
@@ -2044,6 +2047,58 @@ struct SrrMetadataFile {
 pub struct Bundle {
     pub prefix: String,
     pub urls: Vec<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct TenxBundle {
+    pub sample: String,
+    pub matrix: String,
+    pub barcodes: String,
+    pub features: String,
+}
+
+impl TenxBundle {
+    pub(crate) fn from_urls(bundle: &Bundle) -> Result<Self, KiraError> {
+        let mut bundle_files = [None, None, None];
+        for url in &bundle.urls {
+            let path = geo_relative_path(url);
+            let lowercase = path.to_ascii_lowercase();
+            let name = lowercase.strip_suffix(".gz").unwrap_or(&lowercase);
+            let slot = if name.ends_with("matrix.mtx") {
+                0
+            } else if name.ends_with("barcodes.tsv") {
+                1
+            } else {
+                2
+            };
+            if let Some(previous) = &bundle_files[slot]
+                && previous != &path
+            {
+                return Err(KiraError::GeoResolution(format!(
+                    "ambiguous 10x file role in {}",
+                    bundle.prefix
+                )));
+            }
+            bundle_files[slot] = Some(path);
+        }
+        let [Some(matrix), Some(barcodes), Some(features)] = bundle_files else {
+            return Err(KiraError::GeoResolution(format!(
+                "incomplete 10x bundle {}",
+                bundle.prefix
+            )));
+        };
+        let sample = bundle.prefix.trim_start_matches('/');
+        Ok(Self {
+            sample: if sample.is_empty() {
+                "sample".to_owned()
+            } else {
+                sample.to_owned()
+            },
+            matrix,
+            barcodes,
+            features,
+        })
+    }
 }
 
 /// Writes normalised, gzip-compressed reads into `out_dir`:

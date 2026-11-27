@@ -309,6 +309,123 @@ pub fn export_nf_core_rnaseq(
     write_text(output, &rows)
 }
 
+/// Prepare canonical matrix directories for Seurat and Scanpy.
+pub fn export_10x(
+    store: &Store,
+    accession: &crate::domain::GeoSeriesAccession,
+    output: &Path,
+) -> Result<ExportArtifact, KiraError> {
+    use crate::app::{TenxBundle, detect_10x_bundles};
+    use std::io::BufReader;
+    use std::path::Component;
+
+    #[derive(Deserialize)]
+    struct Metadata {
+        #[serde(default)]
+        bundles: Vec<TenxBundle>,
+        #[serde(default)]
+        files: Vec<String>,
+    }
+
+    let root = store.project_expression10x_dir(accession);
+    let open = |err: std::io::Error| KiraError::Filesystem(err.to_string());
+    let mut metadata: Metadata = serde_json::from_reader(BufReader::new(
+        std::fs::File::open(root.join("metadata/metadata.json")).map_err(open)?,
+    ))
+    .map_err(|err| KiraError::ConfigParse(err.to_string()))?;
+    // Stores created before bundle metadata recorded only the flat file list.
+    if metadata.bundles.is_empty() {
+        let urls: Vec<_> = metadata
+            .files
+            .iter()
+            .map(|file| format!("file:///suppl/{file}"))
+            .collect();
+        metadata.bundles = detect_10x_bundles(&urls)
+            .iter()
+            .map(TenxBundle::from_urls)
+            .collect::<Result<_, _>>()?;
+    }
+    if metadata.bundles.is_empty() {
+        return Err(KiraError::DatasetNotFound(accession.as_str().to_owned()));
+    }
+    let safe_path = |value: &str| {
+        let path = Path::new(value);
+        if value.is_empty()
+            || !path
+                .components()
+                .all(|part| matches!(part, Component::Normal(_)))
+        {
+            return Err(KiraError::ConfigParse(format!(
+                "invalid relative 10x path: {value}"
+            )));
+        }
+        Ok(())
+    };
+    if output.exists() {
+        return Err(KiraError::Filesystem(format!(
+            "10x export already exists: {}",
+            output.display()
+        )));
+    }
+    let parent = output
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent).map_err(open)?;
+    let staged = tempfile::tempdir_in(parent).map_err(open)?;
+    let mut bytes_written = 0;
+    let mut seen = std::collections::BTreeSet::new();
+    for bundle in metadata.bundles {
+        safe_path(&bundle.sample)?;
+        if !seen.insert(bundle.sample.to_ascii_lowercase()) {
+            return Err(KiraError::ConfigParse(format!(
+                "duplicate 10x sample: {}",
+                bundle.sample
+            )));
+        }
+        let destination = staged.path().join(&bundle.sample);
+        std::fs::create_dir_all(&destination).map_err(open)?;
+        let legacy = bundle
+            .features
+            .to_ascii_lowercase()
+            .trim_end_matches(".gz")
+            .ends_with("genes.tsv");
+        let names = if legacy {
+            ["matrix.mtx", "barcodes.tsv", "genes.tsv"]
+        } else {
+            ["matrix.mtx.gz", "barcodes.tsv.gz", "features.tsv.gz"]
+        };
+        for (source, name) in [bundle.matrix, bundle.barcodes, bundle.features]
+            .iter()
+            .zip(names)
+        {
+            safe_path(source)?;
+            let from = root.join(source);
+            let to = destination.join(name);
+            if source.to_ascii_lowercase().ends_with(".gz") != legacy {
+                std::fs::copy(from, &to).map_err(open)?;
+            } else {
+                let mut reader = crate::bio::open_text_reader(from.as_std_path())?;
+                let mut file = std::fs::File::create(&to).map_err(open)?;
+                if legacy {
+                    std::io::copy(&mut reader, &mut file).map_err(open)?;
+                } else {
+                    let mut gzip =
+                        flate2::write::GzEncoder::new(file, flate2::Compression::default());
+                    std::io::copy(&mut reader, &mut gzip).map_err(open)?;
+                    gzip.finish().map_err(open)?;
+                }
+            }
+            bytes_written += std::fs::metadata(to).map_err(open)?.len() as usize;
+        }
+    }
+    std::fs::rename(staged.path(), output).map_err(open)?;
+    Ok(ExportArtifact {
+        path: output.display().to_string(),
+        bytes_written,
+    })
+}
+
 fn csv(value: &str) -> String {
     if value.contains([',', '"', '\n']) {
         format!("\"{}\"", value.replace('"', "\"\""))

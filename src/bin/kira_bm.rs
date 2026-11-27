@@ -130,6 +130,9 @@ struct ExportArgs {
     /// JSON mapping from run IDs to sample names and strandedness for nf-core/rnaseq
     #[arg(long)]
     samples: Option<std::path::PathBuf>,
+    /// GEO series accession for a 10x export
+    #[arg(long)]
+    accession: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -138,6 +141,8 @@ enum ExportTarget {
     Snakemake,
     Nextflow,
     NfCoreRnaseq,
+    #[value(name = "10x")]
+    Tenx,
     Bibtex,
     Ris,
     Dockerfile,
@@ -1063,6 +1068,15 @@ fn run_export(store: Store, args: ExportArgs) -> miette::Result<()> {
                 .as_deref()
                 .ok_or_else(|| miette::Report::msg("--samples is required for nf-core-rnaseq"))?;
             exports::export_nf_core_rnaseq(&store, mapping, &output)
+        }
+        ExportTarget::Tenx => {
+            let accession = args
+                .accession
+                .as_deref()
+                .ok_or_else(|| miette::Report::msg("--accession is required for 10x"))?
+                .parse()
+                .into_diagnostic()?;
+            exports::export_10x(&store, &accession, &output)
         }
         ExportTarget::Bibtex => exports::export_citations_bibtex(&store, &output),
         ExportTarget::Ris => exports::export_citations_ris(&store, &output),

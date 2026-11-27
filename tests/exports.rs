@@ -79,3 +79,62 @@ fn cli_exports_workflow_inputs_and_explicit_sample_mapping() {
     assert!(lines[2].starts_with("sample_a,") && lines[2].contains("SRR124"));
     assert!(lines[3].starts_with("sample_b,") && lines[3].ends_with("reads.fastq.gz,,reverse"));
 }
+
+#[test]
+fn cli_exports_legacy_geo_metadata_for_two_10x_readers() {
+    use std::io::Read;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let series = root.join(".kira-bm/expression10x/GSE123");
+    fs::create_dir_all(series.join("metadata")).unwrap();
+    let mut paths = Vec::new();
+    for (sample, features) in [("sample_a", "genes.tsv"), ("sample_b", "features.tsv")] {
+        for (name, body) in [
+            (
+                "matrix.mtx",
+                "%%MatrixMarket matrix coordinate integer general\n1 1 1\n1 1 7\n",
+            ),
+            ("barcodes.tsv", "cell1\n"),
+            (features, "gene1\tGene1\n"),
+        ] {
+            let path = format!("{sample}_{name}");
+            fs::write(series.join(&path), body).unwrap();
+            paths.push(path);
+        }
+    }
+    fs::write(
+        series.join("metadata/metadata.json"),
+        serde_json::to_vec(&serde_json::json!({ "files": paths })).unwrap(),
+    )
+    .unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_kira-bm"))
+        .current_dir(root)
+        .args([
+            "--non-interactive",
+            "export",
+            "--target",
+            "10x",
+            "--accession",
+            "GSE123",
+            "--output",
+            "matrix",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(root.join("matrix/sample_a/genes.tsv").is_file());
+    let legacy = fs::read_to_string(root.join("matrix/sample_a/matrix.mtx")).unwrap();
+    let gz = fs::File::open(root.join("matrix/sample_b/matrix.mtx.gz")).unwrap();
+    let mut modern = String::new();
+    flate2::read::GzDecoder::new(gz)
+        .read_to_string(&mut modern)
+        .unwrap();
+    assert_eq!(modern, legacy);
+    assert!(modern.ends_with("1 1 7\n"));
+    assert!(root.join("matrix/sample_b/features.tsv.gz").is_file());
+}
