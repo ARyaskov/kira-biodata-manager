@@ -34,6 +34,13 @@ impl FastaVariant {
 
 pub trait EnsemblClient: Send + Sync {
     fn species_info(&self, species: &str) -> Result<EnsemblSpecies, KiraError>;
+    fn species_info_for_release(
+        &self,
+        species: &str,
+        _release: u32,
+    ) -> Result<EnsemblSpecies, KiraError> {
+        self.species_info(species)
+    }
     /// Downloads the DNA FASTA (`primary_assembly` when available, otherwise
     /// `toplevel`) and reports which one was used.
     fn download_genome_fasta(
@@ -132,7 +139,69 @@ pub fn gtf_url(species: &str, assembly: &str, release: u32) -> String {
     )
 }
 
+fn assembly_from_gtf_listing(
+    listing: &str,
+    species: &str,
+    release: u32,
+) -> Result<String, KiraError> {
+    let prefix = format!("{}.", capitalize_species(species));
+    let suffix = format!(".{release}.gtf.gz");
+    let links = regex::Regex::new(r#"href=["']([^"'<>]+)["']"#).expect("valid href pattern");
+    let matches: std::collections::BTreeSet<_> = links
+        .captures_iter(listing)
+        .filter_map(|link| {
+            let filename = link.get(1)?.as_str().rsplit('/').next()?;
+            let assembly = filename.strip_prefix(&prefix)?.strip_suffix(&suffix)?;
+            (!assembly.is_empty()
+                && !assembly.starts_with("abinitio.")
+                && !assembly.ends_with(".abinitio")
+                && !assembly.starts_with("chr.")
+                && !assembly.ends_with(".chr"))
+            .then_some(assembly)
+        })
+        .collect();
+    if matches.len() != 1 {
+        return Err(KiraError::Provider {
+            provider: PROVIDER.to_owned(),
+            message: format!(
+                "expected one annotated assembly for {species} in release {release}, found {matches:?}"
+            ),
+        });
+    }
+    Ok(matches.into_iter().next().unwrap().to_owned())
+}
+
 impl EnsemblClient for EnsemblHttpClient {
+    fn species_info_for_release(
+        &self,
+        species: &str,
+        release: u32,
+    ) -> Result<EnsemblSpecies, KiraError> {
+        let url = format!("{ENSEMBL_FTP}/release-{release}/gtf/{species}/");
+        let response = send_with_retries(
+            || self.client.get(&url),
+            |message| KiraError::Provider {
+                provider: PROVIDER.to_owned(),
+                message,
+            },
+        )?;
+        if !response.status().is_success() {
+            return Err(provider_status_error(PROVIDER, response));
+        }
+        let listing = response.text().map_err(|err| KiraError::Provider {
+            provider: PROVIDER.to_owned(),
+            message: err.to_string(),
+        })?;
+        let assembly = assembly_from_gtf_listing(&listing, species, release)?;
+        Ok(EnsemblSpecies {
+            assembly_name: assembly.clone(),
+            assembly,
+            assembly_accession: None,
+            display_name: species.to_owned(),
+            taxon_id: 0,
+        })
+    }
+
     fn species_info(&self, species: &str) -> Result<EnsemblSpecies, KiraError> {
         let url = format!("{ENSEMBL_REST}/info/assembly/{species}?content-type=application/json");
         let response = send_with_retries(
@@ -221,5 +290,24 @@ pub fn capitalize_species(species: &str) -> String {
     match chars.next() {
         Some(c) => c.to_ascii_uppercase().to_string() + chars.as_str(),
         None => String::new(),
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+
+    #[test]
+    fn archive_picks_the_requested_release_and_whole_assembly() {
+        let listing = r#"
+            <a href="Mus_musculus.GRCm39.113.gtf.gz">current</a>
+            <a href="Mus_musculus.GRCm38.102.chr.gtf.gz">chromosomes</a>
+            <a href="Mus_musculus.GRCm38.102.gtf.gz">archive</a>
+        "#;
+        assert_eq!(
+            assembly_from_gtf_listing(listing, "mus_musculus", 102).unwrap(),
+            "GRCm38"
+        );
+        assert!(assembly_from_gtf_listing(listing, "mus_musculus", 101).is_err());
     }
 }

@@ -1741,7 +1741,7 @@ impl<
         };
         self.materialize(placement, options, sink, |dir| {
             emit(sink, "ensembl.request");
-            let info = client.species_info(spec.species())?;
+            let info = client.species_info_for_release(spec.species(), spec.release())?;
             let fasta = dir.join("genome.fa.gz");
             let gtf = dir.join("annotation.gtf.gz");
             let variant = client.download_genome_fasta(
@@ -1751,10 +1751,15 @@ impl<
                 fasta.as_std_path(),
             )?;
             client.download_gtf(spec.species(), &info, spec.release(), gtf.as_std_path())?;
+            let source_urls = [
+                crate::providers::ensembl::fasta_url(spec.species(), &info.assembly, spec.release(), variant),
+                crate::providers::ensembl::gtf_url(spec.species(), &info.assembly, spec.release()),
+            ];
             write_json(
                 dir.join("metadata.json").as_std_path(),
                 &json!({
                     "registry": "ensembl",
+                    "source_urls": source_urls,
                     "species": spec.species(),
                     "release": spec.release(),
                     "assembly": info.assembly,
@@ -1769,7 +1774,7 @@ impl<
             )?;
             Ok(Produced {
                 options: Some(
-                    json!({ "assembly": info.assembly, "fasta_variant": variant.as_str() }),
+                    json!({ "assembly": info.assembly, "fasta_variant": variant.as_str(), "source_urls": source_urls }),
                 ),
                 release: Some(spec.release().to_string()),
             })
