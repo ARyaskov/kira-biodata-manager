@@ -210,7 +210,7 @@ fn locked_offline_cli_restores_only_matching_bytes() {
     });
     lock.save(&lock_path).unwrap();
     let expected_lock = std::fs::read(&lock_path).unwrap();
-    let args = ["fetch", "protein:1LYZ", "--locked", "--offline"];
+    let args = ["fetch", "--locked", "--offline"];
     assert!(command(&args).status.success());
     let restored = project.join(".kira-bm/proteins/1LYZ/1LYZ.cif");
     assert_eq!(std::fs::read(&restored).unwrap(), b"data_original\n");

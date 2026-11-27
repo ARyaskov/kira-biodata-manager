@@ -666,7 +666,7 @@ fn run_fetch<
         .transpose()
         .into_diagnostic()?;
 
-    let resolved_config = if specifier.is_none() {
+    let resolved_config = if specifier.is_none() && (!locked || config.is_some()) {
         ConfigLoader::resolve(config.as_deref())
             .into_diagnostic()
             .map(Some)?

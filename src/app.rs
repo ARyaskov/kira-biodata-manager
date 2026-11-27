@@ -447,6 +447,9 @@ impl<
                 failed,
             });
         }
+        if options.locked && config.is_none() {
+            return self.restore_from_lock(&options, sink);
+        }
         let Some(config) = config else {
             return Err(KiraError::MissingConfig);
         };
@@ -467,6 +470,43 @@ impl<
         }
 
         let failed = items.iter().filter(|i| i.error.is_some()).count();
+        Ok(FetchResult {
+            items,
+            summary: None,
+            failed,
+        })
+    }
+
+    fn restore_from_lock(
+        &self,
+        options: &FetchOptions,
+        sink: &dyn ProgressSink,
+    ) -> Result<FetchResult, KiraError> {
+        let lock = Lockfile::load_required(&Lockfile::project_path(self.store.project_root()))?;
+        let mut items = Vec::with_capacity(lock.entries.len());
+        for entry in lock.entries.values() {
+            let result = (|| {
+                let mut request = request_from_lock_entry(entry)?;
+                if let DatasetSpecifier::Doi(doi) = &request.specifier {
+                    return self.materialize_doi(doi, options, sink);
+                }
+                let mut options = options.clone();
+                let recorded = entry.options.as_ref();
+                options.geo_samples = recorded
+                    .and_then(|data| data.get("samples"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                request.srr_paired = recorded
+                    .and_then(|data| data.get("paired"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                Ok(self.fetch_single(request, &FetchOverrides::default(), &options, sink))
+            })();
+            items.push(result.unwrap_or_else(|err| {
+                error_item(&entry.dataset_type, &entry.id, entry.format.clone(), &err)
+            }));
+        }
+        let failed = items.iter().filter(|item| item.error.is_some()).count();
         Ok(FetchResult {
             items,
             summary: None,
@@ -1849,27 +1889,25 @@ impl<
         })
     }
 
-    fn fetch_doi(
+    fn materialize_doi(
         &self,
-        doi: Doi,
-        overrides: FetchOverrides,
-        options: FetchOptions,
+        doi: &Doi,
+        options: &FetchOptions,
         sink: &dyn ProgressSink,
-    ) -> Result<FetchResult, KiraError> {
+    ) -> Result<FetchItemResult, KiraError> {
         emit(sink, format!("phase=Resolve; doi {}", doi.as_str()));
         if !options.dry_run {
             self.store.ensure_project_root()?;
         }
 
         let id = doi.as_str();
-        let project_target = self.store.project_doi_dir(&doi);
-        let resolution_path = self.store.project_doi_resolution_path(&doi);
+        let project_target = self.store.project_doi_dir(doi);
         let cache_target = self
             .store
             .cache_root()
             .join("doi")
             .join(project_target.file_name().expect("encoded DOI directory"));
-        let provenance = self.materialize(
+        self.materialize(
             Placement {
                 dataset_type: "doi",
                 id: id.to_owned(),
@@ -1881,12 +1919,12 @@ impl<
                 request_options: None,
                 required_suffix: Some("doi_resolution.json".to_owned()),
             },
-            &options,
+            options,
             sink,
             |staging| {
                 emit(sink, "phase=Fetch; resolving Crossref metadata");
                 let resolver = DoiResolver::new()?;
-                let resolution = resolver.resolve_with_progress(&doi, |msg| emit(sink, msg))?;
+                let resolution = resolver.resolve_with_progress(doi, |msg| emit(sink, msg))?;
                 write_doi_resolution(&staging.join("doi_resolution.json"), &resolution)?;
                 Ok(Produced {
                     options: Some(json!({
@@ -1896,7 +1934,18 @@ impl<
                     release: None,
                 })
             },
-        )?;
+        )
+    }
+
+    fn fetch_doi(
+        &self,
+        doi: Doi,
+        overrides: FetchOverrides,
+        options: FetchOptions,
+        sink: &dyn ProgressSink,
+    ) -> Result<FetchResult, KiraError> {
+        let provenance = self.materialize_doi(&doi, &options, sink)?;
+        let resolution_path = self.store.project_doi_resolution_path(&doi);
         if options.dry_run && provenance.action != "project" {
             return Ok(FetchResult {
                 items: vec![provenance],
@@ -2338,6 +2387,48 @@ fn read_doi_resolution(path: &Utf8PathBuf) -> Result<DoiResolution, KiraError> {
 fn write_doi_resolution(path: &Utf8PathBuf, value: &DoiResolution) -> Result<(), KiraError> {
     let bytes = serde_json::to_vec_pretty(value).map_err(fs_err)?;
     Store::write_bytes_atomic(path, &bytes)
+}
+
+fn request_from_lock_entry(entry: &LockEntry) -> Result<DatasetRequest, KiraError> {
+    let specifier = match entry.dataset_type.as_str() {
+        "go" | "kegg" | "reactome" => entry.id.clone(),
+        other => format!("{other}:{}", entry.id),
+    };
+    let mut request = DatasetRequest::from(specifier.parse::<DatasetSpecifier>()?);
+    match &request.specifier {
+        DatasetSpecifier::Protein(_) => {
+            request.protein_format = entry
+                .format
+                .as_deref()
+                .and_then(parse_protein_format)
+                .ok_or_else(|| {
+                    KiraError::VerifyFailed(format!("{}: invalid locked protein format", entry.id))
+                })?;
+        }
+        DatasetSpecifier::Srr(_) => {
+            request.srr_format = match entry.format.as_deref() {
+                Some("fastq") => SrrFormat::Fastq,
+                Some("fasta") => SrrFormat::Fasta,
+                _ => {
+                    return Err(KiraError::VerifyFailed(format!(
+                        "{}: invalid locked read format",
+                        entry.id
+                    )));
+                }
+            };
+        }
+        DatasetSpecifier::Genome(_) => {
+            request.genome_include = entry
+                .options
+                .as_ref()
+                .and_then(|options| options.get("include"))
+                .map(|include| serde_json::from_value(include.clone()))
+                .transpose()
+                .map_err(|err| KiraError::ConfigParse(err.to_string()))?;
+        }
+        _ => {}
+    }
+    Ok(request)
 }
 
 fn parse_protein_format(value: &str) -> Option<ProteinFormat> {

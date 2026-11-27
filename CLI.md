@@ -31,6 +31,7 @@ Notes:
 - `--no-cache` writes only to the project store.
 - `--force` re-downloads even if cache/project already has the dataset.
 - `--locked` requires a matching `kira-bm.lock` entry and checks the SHA-256 before placement.
+  Without a specifier or an explicit `--config`, it restores every lockfile entry with its recorded options.
 - `--offline` uses the project store and cache without fetching from a registry. Combine it with `--locked` to restore the same bytes from a populated cache.
 - `--dry-run` reports what would happen without touching the stores.
 
