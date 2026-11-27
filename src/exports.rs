@@ -254,9 +254,10 @@ pub fn export_nf_core_rnaseq(
     }
     let entries = manifest_entries(store)?;
     let mut rows = String::from("sample,fastq_1,fastq_2,strandedness\n");
+    let mut layouts = std::collections::BTreeMap::new();
     for (run, sample) in mapping {
-        if sample.sample.trim().is_empty()
-            || sample.sample.contains(['\r', '\n'])
+        if sample.sample.is_empty()
+            || sample.sample.chars().any(char::is_whitespace)
             || !matches!(
                 sample.strandedness.as_str(),
                 "unstranded" | "forward" | "reverse" | "auto"
@@ -274,6 +275,11 @@ pub fn export_nf_core_rnaseq(
                     && entry.format.as_deref() == Some("fastq")
             })
             .ok_or_else(|| KiraError::DatasetNotFound(run.clone()))?;
+        if entry.files.iter().any(|file| file.role == "unpaired_read") {
+            return Err(KiraError::ConfigParse(format!(
+                "{run}: nf-core/rnaseq cannot include orphan reads alongside paired reads; use the file manifest"
+            )));
+        }
         let (r1, r2) = fastq_paths(entry);
         if r1.is_empty()
             || ![r1, r2]
@@ -284,6 +290,16 @@ pub fn export_nf_core_rnaseq(
         {
             return Err(KiraError::ConfigParse(format!(
                 "{run}: expected a complete gzipped FASTQ layout"
+            )));
+        }
+        let layout = (sample.strandedness.as_str(), !r2.is_empty());
+        if let Some(previous) =
+            layouts.insert(sample.sample.clone(), (layout.0.to_owned(), layout.1))
+            && (previous.0 != layout.0 || previous.1 != layout.1)
+        {
+            return Err(KiraError::ConfigParse(format!(
+                "{run}: all runs of sample {} must agree on strandedness and pairing",
+                sample.sample
             )));
         }
         let absolute = |path: &str| {

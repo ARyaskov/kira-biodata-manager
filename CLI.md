@@ -134,7 +134,9 @@ use), and removes orphaned cache metadata records.
 The \`manifest\` target includes a schema version and paths and roles for individual files.
 The \`nf-core-rnaseq\` target takes \`--samples PATH\` with a JSON mapping such as
 \`{"SRR123":{"sample":"sample_a","strandedness":"auto"}}\`. Use the same sample
-name for multiple runs of one biological sample. The CSV uses absolute FASTQ paths.
+name for multiple runs of one biological sample and keep pairing and strandedness consistent.
+The CSV uses absolute FASTQ paths. Runs with orphan reads require a workflow that
+can handle the additional file listed in the manifest.
 Use the 10x target with --accession GSE and a new output directory to prepare
 one canonical matrix directory per sample for Seurat or Scanpy.
 
