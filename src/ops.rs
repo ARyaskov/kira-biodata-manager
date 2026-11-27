@@ -95,6 +95,7 @@ pub fn gc_cache(store: &Store, max_bytes: u64) -> Result<GcReport, KiraError> {
             orphaned_metadata_removed: 0,
         });
     }
+    let _guard = store.lock_cache(false)?;
     let before_bytes = dir_size(&cache_root)?;
     let mut removed = Vec::new();
     if before_bytes > max_bytes {

@@ -355,6 +355,7 @@ impl Store {
     }
 
     pub fn clear_project(&self) -> Result<(), KiraError> {
+        let _guard = self.lock_project()?;
         if self.project_root.as_std_path().exists() {
             fs::remove_dir_all(self.project_root.as_std_path())
                 .map_err(|err| KiraError::Filesystem(err.to_string()))?;
@@ -365,20 +366,18 @@ impl Store {
     /// Removes stale `kira-bm-*` staging directories left behind by an
     /// interrupted run.
     pub fn cleanup_stale_temp(&self) {
-        for root in [&self.project_root, &self.cache_root] {
-            let Ok(entries) = fs::read_dir(root.as_std_path()) else {
-                continue;
-            };
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let name = name.to_string_lossy();
-                if name.starts_with("kira-bm-") || name.starts_with(".kira-bm-tmp-") {
-                    let path = entry.path();
-                    if path.is_dir() {
-                        let _ = fs::remove_dir_all(&path);
-                    } else {
-                        let _ = fs::remove_file(&path);
-                    }
+        let Ok(entries) = fs::read_dir(self.project_root.as_std_path()) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("kira-bm-") || name.starts_with(".kira-bm-tmp-") {
+                let path = entry.path();
+                if path.is_dir() {
+                    let _ = fs::remove_dir_all(&path);
+                } else {
+                    let _ = fs::remove_file(&path);
                 }
             }
         }
@@ -386,7 +385,7 @@ impl Store {
 
     // ----- locking -----------------------------------------------------------
 
-    fn lock_file(path: &Path) -> Result<StoreLock, KiraError> {
+    fn lock_file(path: &Path, shared: bool) -> Result<StoreLock, KiraError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|err| KiraError::Filesystem(err.to_string()))?;
         }
@@ -397,21 +396,41 @@ impl Store {
             .truncate(false)
             .open(path)
             .map_err(|err| KiraError::Filesystem(format!("lock {}: {err}", path.display())))?;
-        file.lock()
-            .map_err(|err| KiraError::Filesystem(format!("lock {}: {err}", path.display())))?;
+        let result = if shared {
+            file.lock_shared()
+        } else {
+            file.lock()
+        };
+        result.map_err(|err| KiraError::Filesystem(format!("lock {}: {err}", path.display())))?;
         Ok(StoreLock { _file: file })
     }
 
     /// Serialises writers of the project store (lockfile, metadata).
     pub fn lock_project(&self) -> Result<StoreLock, KiraError> {
-        Self::lock_file(&self.project_root.as_std_path().join(".lock"))
+        let name = self.project_root.file_name().unwrap_or(".kira-bm");
+        Self::lock_file(
+            self.project_dir()
+                .join(format!("{name}.guard"))
+                .as_std_path(),
+            false,
+        )
     }
 
     /// Serialises concurrent fetches of the same dataset across processes
     /// sharing the global cache.
     pub fn lock_dataset(&self, dataset_type: &str, id: &str) -> Result<StoreLock, KiraError> {
         let name = format!("{dataset_type}-{}.lock", encode_component(id));
-        Self::lock_file(&self.cache_root.as_std_path().join(".locks").join(name))
+        Self::lock_file(
+            &self.cache_root.as_std_path().join(".locks").join(name),
+            false,
+        )
+    }
+
+    pub(crate) fn lock_cache(&self, shared: bool) -> Result<StoreLock, KiraError> {
+        Self::lock_file(
+            &self.cache_root.as_std_path().join(".locks/cache.guard"),
+            shared,
+        )
     }
 
     /// Updates the "last used" marker of a cached dataset directory.

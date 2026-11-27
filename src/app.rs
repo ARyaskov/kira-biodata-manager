@@ -403,9 +403,10 @@ impl<
         let _project_guard = if options.dry_run {
             None
         } else {
+            let guard = self.store.lock_project()?;
             self.store.ensure_project_root()?;
             self.store.cleanup_stale_temp();
-            Some(self.store.lock_project()?)
+            Some(guard)
         };
         let mut result = self.fetch_inner(specifier, config, overrides, options.clone(), sink)?;
         result.failed = result.items.iter().filter(|i| i.error.is_some()).count();
@@ -958,9 +959,17 @@ impl<
         F: FnOnce(&Utf8Path) -> Result<Produced, KiraError>,
     {
         emit(sink, format!("phase=Resolve; {} {}", p.dataset_type, p.id));
+        let (_cache_guard, _dataset_guard) = if !options.dry_run && !options.no_cache {
+            let cache = self.store.lock_cache(true)?;
+            let dataset = self.store.lock_dataset(p.dataset_type, &p.id)?;
+            (Some(cache), Some(dataset))
+        } else {
+            (None, None)
+        };
         let project_exists = p.project_target.as_std_path().exists()
             && has_file_with_suffix(&p.project_target, p.required_suffix.as_deref());
-        let cache_exists = p.cache_target.as_std_path().exists()
+        let cache_exists = !options.no_cache
+            && p.cache_target.as_std_path().exists()
             && has_file_with_suffix(&p.cache_target, p.required_suffix.as_deref());
 
         if options.dry_run {
@@ -977,10 +986,6 @@ impl<
         }
 
         self.store.ensure_project_root()?;
-        if !options.no_cache {
-            self.store.ensure_cache_root()?;
-        }
-        let _dataset_guard = self.store.lock_dataset(p.dataset_type, &p.id)?;
 
         let project_meta = Store::find_metadata(
             self.store.project_root(),

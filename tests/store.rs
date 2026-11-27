@@ -43,3 +43,24 @@ fn layout_paths() {
     let go_cache = store.cache_kb_dir("go");
     assert!(normalize(go_cache.as_str()).ends_with("knowledge/go"));
 }
+
+#[test]
+fn project_cleanup_leaves_shared_cache_staging_alone() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = camino::Utf8Path::from_path(temp.path()).unwrap();
+    let store = Store::new_with_paths(root.join("project"), root.join("cache"));
+    let project_staging = store.project_root().join("kira-bm-stale");
+    let cache_staging = store.cache_root().join("kira-bm-active");
+    std::fs::create_dir_all(&project_staging).unwrap();
+    std::fs::create_dir_all(&cache_staging).unwrap();
+
+    let guard = store.lock_project().unwrap();
+    store.cleanup_stale_temp();
+    assert!(!project_staging.exists());
+    assert!(cache_staging.is_dir());
+    drop(guard);
+
+    store.clear_project().unwrap();
+    assert!(!store.project_root().exists());
+    assert!(root.join("project.guard").is_file());
+}
