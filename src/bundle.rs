@@ -46,6 +46,21 @@ pub fn export(store: &Store, output: &Path, keys: &[String]) -> Result<BundleRep
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
+    // Staging inside the project store could become part of a directory artifact
+    // while it is being exported.
+    let existing_parent = parent
+        .ancestors()
+        .find(|path| path.is_dir())
+        .unwrap_or_else(|| Path::new("."));
+    let source_root = fs::canonicalize(store.project_root()).map_err(filesystem)?;
+    if fs::canonicalize(existing_parent)
+        .map_err(filesystem)?
+        .starts_with(source_root)
+    {
+        return Err(KiraError::Filesystem(
+            "bundle destination must be outside the project store".into(),
+        ));
+    }
     fs::create_dir_all(parent).map_err(filesystem)?;
     let staging = tempfile::tempdir_in(parent).map_err(filesystem)?;
     for (relative, entry) in items {

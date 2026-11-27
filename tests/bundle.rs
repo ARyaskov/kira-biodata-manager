@@ -62,6 +62,14 @@ fn bundle_transfers_a_locked_selection_into_an_empty_cache() {
     );
     assert!(!restored.join(".kira-bm/uniprot").exists());
 
+    let nested = cli(
+        &project,
+        &cache,
+        &["bundle", "export", ".kira-bm/uniprot/P69905/nested/bundle"],
+    );
+    assert!(!nested.status.success());
+    assert!(!project.join(".kira-bm/uniprot/P69905/nested").exists());
+
     run(&project, &cache, &["bundle", "export", "full"]);
     let full = project.join("full");
     let another_cache = temp.path().join("another");
