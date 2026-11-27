@@ -14,14 +14,14 @@ CREATE TABLE IF NOT EXISTS datasets (
     dataset_type  TEXT NOT NULL,
     id            TEXT NOT NULL,
     source        TEXT NOT NULL,
-    format        TEXT,
+    format        TEXT NOT NULL DEFAULT '',
     resolved_path TEXT NOT NULL,
     downloaded_at TEXT NOT NULL,
     tool          TEXT NOT NULL,
     organism      TEXT,
     name          TEXT,
     extra_json    TEXT,
-    PRIMARY KEY (dataset_type, id)
+    PRIMARY KEY (dataset_type, id, format)
 );
 CREATE INDEX IF NOT EXISTS idx_datasets_organism ON datasets(organism);
 CREATE INDEX IF NOT EXISTS idx_datasets_name ON datasets(name);
@@ -85,8 +85,34 @@ impl Index {
             std::fs::create_dir_all(parent)
                 .map_err(|err| KiraError::Filesystem(err.to_string()))?;
         }
-        let conn = Connection::open(&path).map_err(|err| KiraError::Filesystem(err.to_string()))?;
-        conn.execute_batch(SCHEMA_SQL)
+        let mut conn =
+            Connection::open(&path).map_err(|err| KiraError::Filesystem(err.to_string()))?;
+        let tx = conn
+            .transaction()
+            .map_err(|err| KiraError::Filesystem(err.to_string()))?;
+        let old_schema: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('datasets') WHERE name='format' AND pk=0)",
+            [],
+            |row| row.get(0),
+        ).map_err(|err| KiraError::Filesystem(err.to_string()))?;
+        if old_schema {
+            tx.execute_batch(
+                "DROP INDEX IF EXISTS idx_datasets_organism;
+                 DROP INDEX IF EXISTS idx_datasets_name;
+                 DROP INDEX IF EXISTS idx_datasets_source;
+                 ALTER TABLE datasets RENAME TO datasets_v1;",
+            )
+            .map_err(|err| KiraError::Filesystem(err.to_string()))?;
+        }
+        tx.execute_batch(SCHEMA_SQL)
+            .map_err(|err| KiraError::Filesystem(err.to_string()))?;
+        if old_schema {
+            tx.execute_batch(
+                "INSERT INTO datasets SELECT dataset_type,id,source,coalesce(format,''),resolved_path,downloaded_at,tool,organism,name,extra_json FROM datasets_v1;
+                 DROP TABLE datasets_v1;",
+            ).map_err(|err| KiraError::Filesystem(err.to_string()))?;
+        }
+        tx.commit()
             .map_err(|err| KiraError::Filesystem(err.to_string()))?;
         Ok(Self { conn })
     }
@@ -126,7 +152,7 @@ impl Index {
                     meta.dataset_type,
                     meta.id,
                     meta.source,
-                    meta.format,
+                    meta.format.as_deref().unwrap_or(""),
                     meta.resolved_path,
                     meta.downloaded_at,
                     meta.tool,
@@ -158,13 +184,13 @@ impl Index {
         let mut stmt = self
             .conn
             .prepare(
-                "SELECT dataset_type, id, source, format, resolved_path, organism, name \
+                "SELECT dataset_type, id, source, nullif(format,''), resolved_path, organism, name \
                  FROM datasets \
                  WHERE LOWER(id) LIKE ?1 \
                     OR LOWER(IFNULL(name,'')) LIKE ?1 \
                     OR LOWER(IFNULL(organism,'')) LIKE ?1 \
                     OR LOWER(source) LIKE ?1 \
-                 ORDER BY dataset_type, id \
+                 ORDER BY dataset_type, id, format \
                  LIMIT ?2",
             )
             .map_err(|err| KiraError::Filesystem(err.to_string()))?;

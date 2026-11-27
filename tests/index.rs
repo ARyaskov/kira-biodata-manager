@@ -57,3 +57,30 @@ fn xrefs_for_uniprot() {
     let targets: Vec<&str> = refs.iter().map(|r| r.target.as_str()).collect();
     assert!(targets.contains(&"1A3N"));
 }
+
+#[test]
+fn search_keeps_both_formats_of_one_structure() {
+    let (_temp, store) = build_store_with_metadata();
+    for format in ["cif", "pdb"] {
+        let metadata = Metadata {
+            dataset_type: "protein".into(),
+            id: "1LYZ".into(),
+            source: "rcsb".into(),
+            format: Some(format.into()),
+            resolved_path: format!("proteins/1LYZ/1LYZ.{format}"),
+            downloaded_at: String::new(),
+            tool: String::new(),
+            options: None,
+        };
+        Store::write_metadata(
+            &store.project_metadata_path_fmt("protein", "1LYZ", Some(format)),
+            &metadata,
+        )
+        .unwrap();
+    }
+    let mut index = Index::open(&store).unwrap();
+    index.rebuild(&store).unwrap();
+    let hits = index.search("1LYZ", 10).unwrap();
+    let formats: Vec<_> = hits.iter().map(|hit| hit.format.as_deref()).collect();
+    assert_eq!(formats, [Some("cif"), Some("pdb")]);
+}
