@@ -36,7 +36,7 @@ fn cif_pdb_roundtrip_smoke() {
     let cif2 = temp.path().join("tiny2.cif");
     fs::write(
         &cif,
-        b"data_test\nloop_\n_atom_site.group_PDB\n_atom_site.id\n_atom_site.label_atom_id\n_atom_site.label_comp_id\n_atom_site.label_asym_id\n_atom_site.label_seq_id\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n_atom_site.occupancy\n_atom_site.B_iso_or_equiv\n_atom_site.type_symbol\nATOM 1 N MET A 1 11.000 12.000 13.000 1.00 20.00 N\nATOM 2 CA MET A 1 12.000 13.000 14.000 1.00 20.00 C\n",
+        b"data_test\nloop_\n_atom_site.group_PDB\n_atom_site.id\n_atom_site.label_atom_id\n_atom_site.label_comp_id\n_atom_site.label_asym_id\n_atom_site.label_seq_id\n_atom_site.Cartn_x\n_atom_site.Cartn_y\n_atom_site.Cartn_z\n_atom_site.occupancy\n_atom_site.B_iso_or_equiv\n_atom_site.type_symbol\nATOM 1 N MET A 1 11.000 12.000 13.000 1.00 20.00 N ATOM 2 CA MET A 1\n12.000 13.000 14.000 1.00 20.00 C\n",
     )
     .unwrap();
     let n = bio::cif_to_pdb(&cif, &pdb).unwrap();

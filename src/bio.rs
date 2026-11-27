@@ -611,34 +611,34 @@ pub fn cif_to_pdb(input: &Path, output: &Path) -> Result<u64, KiraError> {
             continue;
         }
         pending.extend(cif_tokens(t));
-        if pending.len() < headers.len() {
-            // row continues on the next line
-            continue;
-        }
-        let fields: Vec<String> = pending.drain(..headers.len()).collect();
-        pending.clear();
-        let get = |i: Option<usize>| cif_value(i.and_then(|i| fields.get(i)).map(String::as_str));
+        let complete = pending.len() / headers.len() * headers.len();
+        for fields in pending[..complete].chunks_exact(headers.len()) {
+            let get =
+                |i: Option<usize>| cif_value(i.and_then(|i| fields.get(i)).map(String::as_str));
 
-        let group = get(cols.group).unwrap_or("ATOM");
-        if group != "ATOM" && group != "HETATM" {
-            continue;
-        }
-        let model = get(cols.model).map(str::to_string);
-        if model != current_model {
-            if model_open {
-                writeln!(writer, "ENDMDL").map_err(|err| KiraError::Filesystem(err.to_string()))?;
-                model_open = false;
+            let group = get(cols.group).unwrap_or("ATOM");
+            if group != "ATOM" && group != "HETATM" {
+                continue;
             }
-            if let Some(m) = &model {
-                writeln!(writer, "MODEL     {:>4}", m)
-                    .map_err(|err| KiraError::Filesystem(err.to_string()))?;
-                model_open = true;
+            let model = get(cols.model).map(str::to_string);
+            if model != current_model {
+                if model_open {
+                    writeln!(writer, "ENDMDL")
+                        .map_err(|err| KiraError::Filesystem(err.to_string()))?;
+                    model_open = false;
+                }
+                if let Some(m) = &model {
+                    writeln!(writer, "MODEL     {:>4}", m)
+                        .map_err(|err| KiraError::Filesystem(err.to_string()))?;
+                    model_open = true;
+                }
+                current_model = model;
             }
-            current_model = model;
+            let pdb_line = format_pdb_atom(&cols, fields)?;
+            writeln!(writer, "{pdb_line}").map_err(|err| KiraError::Filesystem(err.to_string()))?;
+            atom_count += 1;
         }
-        let pdb_line = format_pdb_atom(&cols, &fields)?;
-        writeln!(writer, "{pdb_line}").map_err(|err| KiraError::Filesystem(err.to_string()))?;
-        atom_count += 1;
+        pending.drain(..complete);
     }
     if model_open {
         writeln!(writer, "ENDMDL").map_err(|err| KiraError::Filesystem(err.to_string()))?;
