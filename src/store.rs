@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 
 use camino::{Utf8Path, Utf8PathBuf};
 use directories::BaseDirs;
-use fs2::FileExt;
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -398,7 +397,7 @@ impl Store {
             .truncate(false)
             .open(path)
             .map_err(|err| KiraError::Filesystem(format!("lock {}: {err}", path.display())))?;
-        file.lock_exclusive()
+        file.lock()
             .map_err(|err| KiraError::Filesystem(format!("lock {}: {err}", path.display())))?;
         Ok(StoreLock { _file: file })
     }

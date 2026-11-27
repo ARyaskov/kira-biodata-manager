@@ -5,13 +5,13 @@ Reproducible bio-data manager with a project-local store and a shared global cac
 
 ## Prerequisites
 
-- Rust 1.95+ (Edition 2024)
+- Rust 1.100+ (Edition 2024)
 - Network access to NCBI (Datasets, E-utilities, GEO), RCSB PDB, UniProt, ENA, Ensembl,
   AlphaFold DB, InterPro/Pfam, GO, KEGG, Reactome
 
 ## Installation
 
-Install from crates.io (Rust 1.95+ / Windows / Linux / MacOS):
+Install from crates.io (Rust 1.100+ / Windows / Linux / MacOS):
 
 ```bash
 cargo install kira-biodata-manager
