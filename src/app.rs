@@ -2153,7 +2153,7 @@ impl TenxBundle {
         for url in &bundle.urls {
             let path = geo_relative_path(url);
             let lowercase = path.to_ascii_lowercase();
-            let name = lowercase.strip_suffix(".gz").unwrap_or(&lowercase);
+            let name = lowercase.trim_suffix(".gz");
             let slot = if name.ends_with("matrix.mtx") {
                 0
             } else if name.ends_with("barcodes.tsv") {
@@ -2278,7 +2278,7 @@ fn fastq_to_fasta_gz(input: &Path, output: &Path) -> Result<(), KiraError> {
                 "invalid FASTQ: truncated record".to_string(),
             ));
         }
-        let body = header.strip_prefix(b"@").unwrap_or(&header);
+        let body = header.trim_prefix(b"@");
         writer.write_all(b">").map_err(fs_err)?;
         writer.write_all(body).map_err(fs_err)?;
         writer.write_all(b"\n").map_err(fs_err)?;

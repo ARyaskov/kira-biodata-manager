@@ -145,7 +145,7 @@ pub fn parse_go_header(content: &[u8]) -> (Option<String>, Option<String>) {
     for line in text.lines().take(50) {
         if let Some(value) = line.strip_prefix("data-version:") {
             let value = value.trim();
-            let value = value.strip_prefix("releases/").unwrap_or(value);
+            let value = value.trim_prefix("releases/");
             version = Some(value.to_string());
         }
         if let Some(value) = line.strip_prefix("date:") {

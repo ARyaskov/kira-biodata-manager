@@ -1,4 +1,4 @@
-use assert_matches::assert_matches;
+use std::assert_matches;
 
 use kira_biodata_manager::domain::{
     DatasetSpecifier, Doi, GenomeAccession, GeoSeriesAccession, ProteinFormat, ProteinId, Registry,

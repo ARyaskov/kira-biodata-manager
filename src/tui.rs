@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
 use std::fs::OpenOptions;
 use std::io::{self, BufWriter, Write};
+use std::mem::DropGuard;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
@@ -194,6 +195,34 @@ impl ProgressSink for TuiProgress {
     }
 }
 
+type TerminalGuard = DropGuard<(), fn(())>;
+
+fn restore_terminal() -> io::Result<()> {
+    let raw_mode = disable_raw_mode();
+    let screen = io::stdout().execute(LeaveAlternateScreen).map(|_| ());
+    raw_mode.and(screen)
+}
+
+fn open_terminal() -> miette::Result<(Terminal<CrosstermBackend<io::Stdout>>, TerminalGuard)> {
+    enable_raw_mode().into_diagnostic()?;
+    let guard = DropGuard::new(
+        (),
+        (|()| {
+            let _ = restore_terminal();
+        }) as fn(()),
+    );
+    let mut stdout = io::stdout();
+    stdout.execute(EnterAlternateScreen).into_diagnostic()?;
+    let terminal = Terminal::new(CrosstermBackend::new(stdout)).into_diagnostic()?;
+    Ok((terminal, guard))
+}
+
+fn close_terminal(guard: TerminalGuard) -> miette::Result<()> {
+    restore_terminal().into_diagnostic()?;
+    DropGuard::dismiss(guard);
+    Ok(())
+}
+
 impl Tui {
     pub fn new(kind: ProgressSinkKind) -> Self {
         let summary = StoreSummary {
@@ -260,12 +289,7 @@ impl Tui {
     {
         self.set_active(true);
 
-        let mut stdout = io::stdout();
-        enable_raw_mode().into_diagnostic()?;
-        stdout.execute(EnterAlternateScreen).into_diagnostic()?;
-
-        let backend = CrosstermBackend::new(stdout);
-        let mut terminal = Terminal::new(backend).into_diagnostic()?;
+        let (mut terminal, guard) = open_terminal()?;
         terminal.clear().into_diagnostic()?;
 
         let (tx, rx) = std::sync::mpsc::channel();
@@ -287,10 +311,7 @@ impl Tui {
 
             if let Ok(result) = rx.try_recv() {
                 self.finish_active();
-                disable_raw_mode().into_diagnostic()?;
-                io::stdout()
-                    .execute(LeaveAlternateScreen)
-                    .into_diagnostic()?;
+                close_terminal(guard)?;
                 handle.join().ok();
                 return result.map_err(miette::Report::new);
             }
@@ -306,10 +327,7 @@ impl Tui {
         }
 
         self.finish_active();
-        disable_raw_mode().into_diagnostic()?;
-        io::stdout()
-            .execute(LeaveAlternateScreen)
-            .into_diagnostic()?;
+        close_terminal(guard)?;
         handle
             .join()
             .ok()
@@ -366,12 +384,7 @@ impl Tui {
             state.input_mode = InputMode::Command;
         }
 
-        let mut stdout = io::stdout();
-        enable_raw_mode().into_diagnostic()?;
-        stdout.execute(EnterAlternateScreen).into_diagnostic()?;
-
-        let backend = CrosstermBackend::new(stdout);
-        let mut terminal = Terminal::new(backend).into_diagnostic()?;
+        let (mut terminal, guard) = open_terminal()?;
         terminal.clear().into_diagnostic()?;
 
         let mut tick = 0usize;
@@ -402,10 +415,7 @@ impl Tui {
             tick = tick.wrapping_add(1);
         }
 
-        disable_raw_mode().into_diagnostic()?;
-        io::stdout()
-            .execute(LeaveAlternateScreen)
-            .into_diagnostic()?;
+        close_terminal(guard)?;
         Ok(command)
     }
 
@@ -482,11 +492,7 @@ impl Tui {
     }
 
     pub fn confirm_clear(&mut self) -> miette::Result<bool> {
-        let mut stdout = io::stdout();
-        enable_raw_mode().into_diagnostic()?;
-        stdout.execute(EnterAlternateScreen).into_diagnostic()?;
-        let backend = CrosstermBackend::new(stdout);
-        let mut terminal = Terminal::new(backend).into_diagnostic()?;
+        let (mut terminal, guard) = open_terminal()?;
 
         let confirmed = loop {
             terminal
@@ -513,10 +519,7 @@ impl Tui {
             }
         };
 
-        disable_raw_mode().into_diagnostic()?;
-        io::stdout()
-            .execute(LeaveAlternateScreen)
-            .into_diagnostic()?;
+        close_terminal(guard)?;
         Ok(confirmed)
     }
 
